@@ -1,0 +1,13 @@
+# Vercel only builds the web UI (see vercel.json). Upload just what that build needs,
+# and never local secrets or the Python API/worker.
+/*
+!/apps
+!/packages
+!/package.json
+!/package-lock.json
+!/vercel.json
+.env*
+**/node_modules
+**/dist
+apps/web/e2e
+apps/web/tests
