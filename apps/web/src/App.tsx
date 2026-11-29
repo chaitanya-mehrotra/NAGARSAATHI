@@ -53,7 +53,7 @@ import {
   reportPhotoUrl,
   deduplicateKeepOne,
   YoloAnalysisResult,
-  calculatePriorityScore,
+  PriorityBreakdown,
 } from "./services";
 import { CountUp } from "./motion";
 import { useI18n } from "./i18n";
@@ -1346,89 +1346,6 @@ export function App() {
                           {form.landmark && " · " + form.landmark}
                         </p>
 
-                        {/* LIVE PRIORITISATION PREVIEW */}
-                        {(() => {
-                          const live = calculatePriorityScore({
-                            issue_type: form.issue_type,
-                            claimed_category: form.issue_type,
-                            description: form.description,
-                            seriousness: form.seriousness,
-                            latitude: form.latitude,
-                            longitude: form.longitude,
-                            duplicate_count: 0,
-                            priority: form.issue_type === "electric_pole_fallen" ? "urgent" : "normal",
-                          });
-
-                          return (
-                            <div
-                              style={{
-                                background: "#f8fafc",
-                                border: "1px solid #cbd5e1",
-                                borderRadius: "8px",
-                                padding: "14px",
-                                margin: "16px 0",
-                              }}
-                            >
-                              <div
-                                style={{
-                                  display: "flex",
-                                  justifyContent: "space-between",
-                                  alignItems: "center",
-                                  marginBottom: "8px",
-                                }}
-                              >
-                                <strong style={{ fontSize: "13px", color: "#334155" }}>
-                                  {t("s3.estimate")}
-                                </strong>
-                                <span
-                                  className={"priority-pill " + live.band}
-                                  style={{
-                                    padding: "3px 8px",
-                                    borderRadius: "4px",
-                                    fontWeight: 700,
-                                    fontSize: "12px",
-                                    background:
-                                      live.score >= 90
-                                        ? "#fef2f2"
-                                        : live.score >= 75
-                                        ? "#fffbeb"
-                                        : "#f0fdf4",
-                                    color:
-                                      live.score >= 90
-                                        ? "#991b1b"
-                                        : live.score >= 75
-                                        ? "#92400e"
-                                        : "#166534",
-                                    border: `1px solid ${
-                                      live.score >= 90
-                                        ? "#fecaca"
-                                        : live.score >= 75
-                                        ? "#fde68a"
-                                        : "#bbf7d0"
-                                    }`,
-                                  }}
-                                >
-                                  {live.score.toFixed(1)} / 100
-                                </span>
-                              </div>
-                              <ul
-                                style={{
-                                  margin: 0,
-                                  paddingLeft: "16px",
-                                  fontSize: "12px",
-                                  color: "#64748b",
-                                }}
-                              >
-                                {live.reasons.map((r, i) => (
-                                  <li key={i} style={{ marginBottom: "2px" }}>
-                                    {r}
-                                  </li>
-                                ))}
-                              </ul>
-                            </div>
-                          );
-                        })()}
-
                         <div className="privacy-note">
                           <Info size={18} />
                           <span>{t("s3.note")}</span>
@@ -1732,8 +1649,15 @@ export function App() {
                       </div>
                     ) : rows.length ? (
                       rows.map((r, i) => {
-                        const score: number | undefined = r.priority_score;
-                        const band = score === undefined ? "" : score >= 90 ? "critical" : score >= 75 ? "elevated" : "routine";
+                        const score: number | null | undefined = r.priority_score;
+                        const band =
+                          score == null
+                            ? ""
+                            : r.priority_band === "critical"
+                            ? "critical"
+                            : r.priority_band === "high"
+                            ? "elevated"
+                            : "routine";
                         return (
                           <button
                             key={r.id}
@@ -1761,9 +1685,9 @@ export function App() {
                               {shortReference(r.public_reference) || t("common.reportNo", { id: r.id.slice(0, 8) })}
                             </span>
 
-                            {(score !== undefined || r.duplicate_count > 0 || r.is_suspicious) && (
+                            {(score != null || r.duplicate_count > 0 || r.is_suspicious) && (
                               <div className="row-flags">
-                                {score !== undefined && (
+                                {score != null && (
                                   <span
                                     className={"priority-text " + band}
                                     title={r.priority_reason || t("list.scoreTitle", { score: score.toFixed(1) })}
@@ -1992,19 +1916,53 @@ export function App() {
 
             {/* PRIORITY BREAKDOWN */}
             {(() => {
-              const pe = calculatePriorityScore(detail);
-              const band = pe.score >= 90 ? "critical" : pe.score >= 75 ? "elevated" : "routine";
+              const pb: PriorityBreakdown | null | undefined = detail.priority_breakdown;
+              const score: number | null | undefined = pb?.score ?? detail.priority_score;
+              const rawBand = pb?.band ?? detail.priority_band;
+              const band =
+                rawBand === "critical" ? "critical" : rawBand === "high" ? "elevated" : "routine";
+              const factorLabels: Record<string, string> = {
+                S: "Severity",
+                A: "Age vs. target",
+                R: "Independent reporters",
+                L: "Location exposure",
+                U: "Urgency",
+              };
               return (
                 <section className="drawer-panel">
                   <div className="drawer-panel-head">
                     <h3>{t("drawer.priority")}</h3>
-                    <span className={"score-chip " + band}>{pe.score.toFixed(1)} / 100</span>
+                    {score != null ? (
+                      <span className={"score-chip " + band}>{score.toFixed(1)} / 100</span>
+                    ) : (
+                      <span className="score-chip routine">Pending</span>
+                    )}
                   </div>
-                  <ul className="reason-list">
-                    {pe.reasons.map((r, i) => (
-                      <li key={i}>{r}</li>
-                    ))}
-                  </ul>
+                  {pb ? (
+                    <ul className="reason-list">
+                      {Object.entries(pb.contributions).map(([key, pts]) => (
+                        <li key={key}>
+                          {factorLabels[key] || key}: {pts.toFixed(1)} pts (factor {(pb.factors[key] ?? 0).toFixed(2)})
+                        </li>
+                      ))}
+                      {pb.zone_traffic_weight && pb.zone_traffic_weight > 1.0 && (
+                        <li>Traffic-heavy zone multiplier: {pb.zone_traffic_weight.toFixed(2)}x</li>
+                      )}
+                      {pb.eligible_reporters != null && (
+                        <li>
+                          {pb.eligible_reporters} independent reporter{pb.eligible_reporters === 1 ? "" : "s"}
+                          {pb.report_count ? ` (${pb.report_count} linked report${pb.report_count === 1 ? "" : "s"})` : ""}
+                        </li>
+                      )}
+                      {pb.flags.map((flag) => (
+                        <li key={flag}>{flag.replaceAll("_", " ")}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="muted" style={{ margin: 0, fontSize: "13px" }}>
+                      Priority score is computed once the report is validated and linked to an issue.
+                    </p>
+                  )}
                 </section>
               );
             })()}

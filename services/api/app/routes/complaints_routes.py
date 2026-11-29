@@ -247,8 +247,8 @@ def list_complaints(
             order_clause = "r.received_at DESC"
         elif sort == "oldest":
             order_clause = "r.received_at ASC"
-        else:  # default 'priority' (prioritisation engine first)
-            order_clause = "priority_score DESC, r.received_at DESC"
+        else:  # default 'priority' (canonical priority engine)
+            order_clause = "COALESCE(i.critical_override, false) DESC, ps.score DESC NULLS LAST, r.received_at DESC"
 
         count_query = f"SELECT COUNT(*) FROM {REPORT_WITH_ISSUE_SQL} WHERE {where_clause}"
         total = connection.execute(text(count_query), params).scalar_one()
@@ -270,44 +270,17 @@ def list_complaints(
                 (SELECT a.display_name FROM areas a WHERE a.id = r.area_id) AS area_name,
                 m.id as media_id,
                 u.display_name as citizen_name,
-                COALESCE(ps.score, 
-                    ROUND(
-                        CAST(LEAST(100.0, GREATEST(10.0, ((CASE
-                            -- Critical life safety & fallen electric poles
-                            WHEN r.claimed_category IN ('electric_pole_fallen', 'fallen_pole') OR r.description ILIKE '%electric pole%' OR r.description ILIKE '%live wire%' THEN 95.0
-                            WHEN r.claimed_category = 'both' THEN 80.0
-                            WHEN r.claimed_category = 'waterlogging' THEN 75.0
-                            -- Small pothole vs deep road crater
-                            WHEN r.claimed_category = 'pothole' AND (r.description ILIKE '%small%' OR r.description ILIKE '%minor%') THEN 40.0
-                            WHEN r.claimed_category = 'pothole' THEN 65.0
-                            WHEN r.claimed_category = 'garbage_accumulation' THEN 50.0
-                            WHEN r.claimed_category = 'streetlight_failure' THEN 45.0
-                            ELSE 50.0 
-                        END
-                        -- Number of complaints increases priority (+8.5 pts per confirming report, up to 30 pts)
-                        + LEAST(30.0, COALESCE((
-                            SELECT COUNT(*) * 8.5 FROM issue_report_links dup_link 
-                            WHERE dup_link.issue_id = irl.issue_id AND dup_link.report_id != r.id AND dup_link.active
-                        ), 0.0))
-                        ) *
-                        (CASE 
-                            -- Silk Board heavy traffic corridor
-                            WHEN ST_Y(r.confirmed_point::geometry) BETWEEN 12.910 AND 12.925 
-                             AND ST_X(r.confirmed_point::geometry) BETWEEN 77.615 AND 77.635 THEN 1.25
-                            -- Koramangala commercial arterial corridor
-                            WHEN ST_Y(r.confirmed_point::geometry) BETWEEN 12.925 AND 12.945 
-                             AND ST_X(r.confirmed_point::geometry) BETWEEN 77.615 AND 77.640 THEN 1.15
-                            -- HSR Layout sector corridor
-                            WHEN ST_Y(r.confirmed_point::geometry) BETWEEN 12.900 AND 12.920 
-                             AND ST_X(r.confirmed_point::geometry) BETWEEN 77.635 AND 77.660 THEN 1.10
-                            ELSE 1.00
-                        END)
-                        -- Suspicious mismatch penalty (less priority if flagged)
-                        - (CASE WHEN r.is_suspicious THEN 35.0 ELSE 0.0 END)))) AS numeric), 1)
-                ) as priority_score,
+                ps.score as priority_score,
+                CASE WHEN i.critical_override THEN 'critical' ELSE ps.band END as priority_band,
+                COALESCE(i.report_count, 0) as issue_report_count,
+                COALESCE(i.eligible_reporter_count, 0) as eligible_reporter_count,
                 COALESCE((
-                    SELECT COUNT(*) FROM issue_report_links dup_link 
-                    WHERE dup_link.issue_id = irl.issue_id AND dup_link.report_id != r.id AND dup_link.active
+                    SELECT COUNT(*) FROM issue_report_links dup_link
+                    JOIN reports dup_r ON dup_r.id = dup_link.report_id
+                    WHERE dup_link.issue_id = irl.issue_id
+                      AND dup_link.report_id != r.id
+                      AND dup_link.active
+                      AND dup_r.deleted_at IS NULL
                 ), 0) as duplicate_count
             FROM reports r
             LEFT JOIN users u ON u.id = r.reporter_id
@@ -329,16 +302,9 @@ def list_complaints(
             item["suspicious_reason"] = item.get("suspicious_reason")
             item["status_hint"] = status_hint(item.pop("report_state"), item.pop("raw_review_reason"))
             item["photo_url"] = f"/api/v1/media/{item['media_id']}/content" if item.get("media_id") else None
-            score = float(item.get("priority_score") or 50.0)
-            item["priority_score"] = score
-            if score >= 90:
-                item["priority_band"] = "critical"
-            elif score >= 75:
-                item["priority_band"] = "high"
-            elif score >= 55:
-                item["priority_band"] = "medium"
-            else:
-                item["priority_band"] = "low"
+            raw_score = item.get("priority_score")
+            item["priority_score"] = None if raw_score is None else round(float(raw_score), 2)
+            item["priority_band"] = item.get("priority_band")
             items.append(item)
 
         return {"items": items, "total": total}
@@ -347,6 +313,8 @@ def list_complaints(
 @compat_router.get("/complaints/{report_id}")
 @router.get("/complaints/{report_id}")
 def get_complaint_detail(report_id: UUID, request: Request, actor: CurrentActor) -> dict[str, Any]:
+    from app.domain.priority import view as priority_view
+
     with request.app.state.engine.connect() as connection:
         detail = report_detail(connection, report_id, actor)
         out = detail.model_dump()
@@ -361,6 +329,49 @@ def get_complaint_detail(report_id: UUID, request: Request, actor: CurrentActor)
         out["latitude"] = detail.location.latitude if detail.location else None
         out["longitude"] = detail.location.longitude if detail.location else None
         out["photo_url"] = f"/api/v1/media/{detail.media[0].id}/content" if detail.media else None
+        out["created_at"] = detail.received_at.isoformat()
+
+        duplicate_count = 0
+        priority_score: float | None = None
+        priority_band: str | None = None
+        priority_breakdown: dict[str, Any] | None = None
+        if detail.issue_id is not None:
+            duplicate_count = int(
+                connection.execute(
+                    text("""
+                        SELECT COUNT(*) FROM issue_report_links dup_link
+                        JOIN reports dup_r ON dup_r.id = dup_link.report_id
+                        WHERE dup_link.issue_id = :issue_id
+                          AND dup_link.report_id != :report_id
+                          AND dup_link.active
+                          AND dup_r.deleted_at IS NULL
+                    """),
+                    {"issue_id": detail.issue_id, "report_id": report_id},
+                ).scalar_one()
+            )
+            pv = priority_view(connection, detail.issue_id)
+            if pv is not None:
+                priority_score = round(float(pv.score), 2)
+                priority_band = pv.band
+                priority_breakdown = {
+                    "score": priority_score,
+                    "band": pv.band,
+                    "factors": pv.factors,
+                    "contributions": {k: round(float(v), 2) for k, v in pv.contributions.items()},
+                    "flags": pv.flags,
+                    "age_hours": round(float(pv.age_hours), 1),
+                    "overdue": pv.overdue,
+                    "urgency_source": pv.urgency_source,
+                    "policy_version": pv.policy_version,
+                    "computed_at": pv.computed_at.isoformat(),
+                    "eligible_reporters": pv.inputs.get("eligible_reporters"),
+                    "report_count": pv.inputs.get("report_count"),
+                    "zone_traffic_weight": pv.inputs.get("zone_traffic_weight", 1.0),
+                }
+        out["duplicate_count"] = duplicate_count
+        out["priority_score"] = priority_score
+        out["priority_band"] = priority_band
+        out["priority_breakdown"] = priority_breakdown
         return out
 
 
@@ -490,20 +501,31 @@ def deduplicate_keep_one(
         if issue_id:
             duplicate_report_ids = connection.execute(
                 text("""
-                    SELECT report_id FROM issue_report_links
-                    WHERE issue_id=:issue_id AND report_id != :report_id AND active
+                    SELECT l.report_id FROM issue_report_links l
+                    JOIN reports dup_r ON dup_r.id = l.report_id
+                    WHERE l.issue_id=:issue_id
+                      AND l.report_id != :report_id
+                      AND l.active
+                      AND dup_r.deleted_at IS NULL
                 """),
                 {"issue_id": issue_id, "report_id": report_id},
             ).scalars().all()
         else:
-            # Fallback for reports not yet grouped into an issue: find nearby duplicates of same category within 50 meters
+            # Fallback for reports not yet grouped into an issue: find nearby unlinked duplicates
+            # within the category's configured duplicate radius.
             duplicate_report_ids = connection.execute(
                 text("""
                     SELECT r2.id FROM reports r1
+                    JOIN categories c ON c.code = r1.claimed_category
                     JOIN reports r2 ON r1.claimed_category = r2.claimed_category
                       AND r2.id != r1.id
                       AND r2.deleted_at IS NULL
-                      AND ST_DWithin(r1.confirmed_point, r2.confirmed_point, 50)
+                      AND c.duplicate_radius_m > 0
+                      AND ST_DWithin(r1.confirmed_point, r2.confirmed_point, c.duplicate_radius_m)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM issue_report_links l
+                          WHERE l.report_id = r2.id AND l.active
+                      )
                     WHERE r1.id = :report_id
                 """),
                 {"report_id": report_id},
@@ -511,7 +533,9 @@ def deduplicate_keep_one(
 
         deleted_count = 0
         for dup_id in duplicate_report_ids:
-            # Soft delete duplicate
+            # Soft-delete the redundant report to hide it from complaint lists while keeping its
+            # issue_report_links row active so the issue retains full independent reporter support,
+            # earliest acceptance age, and its computed priority score.
             connection.execute(
                 text("""
                     UPDATE reports
@@ -521,19 +545,15 @@ def deduplicate_keep_one(
                 """),
                 {"id": dup_id, "actor": actor.id, "reason": f"{reason_text} (Primary: #{report_id})"},
             )
-            # Deactivate link
-            connection.execute(
-                text("UPDATE issue_report_links SET active=false WHERE report_id=:id"),
-                {"id": dup_id},
-            )
             # Audit log
             connection.execute(
                 text("""
-                    INSERT INTO moderation_events (report_id, action, actor_id, reason, details)
-                    VALUES (:id, 'deduplication_delete', :actor, :reason, CAST(:details AS jsonb))
+                    INSERT INTO moderation_events (report_id, issue_id, action, actor_id, reason, details)
+                    VALUES (:id, :issue_id, 'deduplication_delete', :actor, :reason, CAST(:details AS jsonb))
                 """),
                 {
                     "id": dup_id,
+                    "issue_id": issue_id,
                     "actor": actor.id,
                     "reason": reason_text,
                     "details": json.dumps(
@@ -542,10 +562,6 @@ def deduplicate_keep_one(
                 },
             )
             deleted_count += 1
-
-        if issue_id:
-            from app.domain.issues import refresh_aggregates
-            refresh_aggregates(connection, issue_id)
 
     return {
         "status": "ok",

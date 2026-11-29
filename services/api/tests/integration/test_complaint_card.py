@@ -53,4 +53,108 @@ def test_list_returns_area_name_and_hint_but_not_the_raw_reason(card_api):
     assert len(items) == 1
     assert items[0]["area_name"] == area["display_name"]
     assert items[0]["status_hint"] == "photo_unclear"
+    assert items[0]["priority_score"] is None
+    assert items[0]["priority_band"] is None
     assert "raw_review_reason" not in items[0] and "report_state" not in items[0]
+
+
+def test_deduplicate_keep_one_preserves_issue_priority_score_and_reporter_support(card_api):
+    from datetime import UTC, datetime, timedelta
+    from app.domain.issues import link, new_issue
+    from app.domain.priority import refresh
+
+    client, engine = card_api
+    admin_body = client.post("/api/v1/auth/demo-login", json={"account_type": "admin"}).json()
+    headers = {"Authorization": f"Bearer {admin_body['access_token']}"}
+    marker = "dedup-pri-" + uuid4().hex[:8]
+    older_time = datetime.now(UTC) - timedelta(hours=24)
+    newer_time = datetime.now(UTC) - timedelta(hours=1)
+
+    with engine.begin() as connection:
+        pilot_id = connection.execute(text("SELECT id FROM pilots WHERE enabled LIMIT 1")).scalar_one()
+        area = connection.execute(
+            text("SELECT id, boundary_version FROM areas WHERE code='south_central' AND pilot_id=:p"),
+            {"p": pilot_id},
+        ).mappings().one()
+        u1 = uuid4()
+        u2 = uuid4()
+        for uid, sub in [(u1, f"dedup-u1-{marker}"), (u2, f"dedup-u2-{marker}")]:
+            connection.execute(
+                text("INSERT INTO users (id, auth_subject, display_name) VALUES (:id, :sub, :name)"),
+                {"id": uid, "sub": sub, "name": sub},
+            )
+        r1 = uuid4()
+        r2 = uuid4()
+        for rid, uid, ts, suffix in [(r1, u1, older_time, "older"), (r2, u2, newer_time, "newer")]:
+            connection.execute(
+                text("""
+                    INSERT INTO reports (
+                        id, public_reference, reporter_id, description, claimed_category,
+                        canonical_category, validation_status, validation_revision, content_revision,
+                        state, confirmed_point, area_id, boundary_version, pilot_id, received_at
+                    )
+                    VALUES (
+                        :id, :ref, :u, :d, 'pothole',
+                        'pothole', 'accepted', 1, 1,
+                        'awaiting_review', ST_SetSRID(ST_MakePoint(77.6230, 12.9170), 4326)::geography,
+                        :a, :bv, :p, :ts
+                    )
+                """),
+                {
+                    "id": rid,
+                    "ref": "NS-" + rid.hex.upper(),
+                    "u": uid,
+                    "d": f"{marker} {suffix}",
+                    "a": area["id"],
+                    "bv": area["boundary_version"],
+                    "p": pilot_id,
+                    "ts": ts,
+                },
+            )
+        rep1 = connection.execute(
+            text("SELECT *, ST_X(confirmed_point::geometry) AS lon, ST_Y(confirmed_point::geometry) AS lat FROM reports WHERE id=:id"),
+            {"id": r1},
+        ).mappings().one()
+        rep2 = connection.execute(
+            text("SELECT *, ST_X(confirmed_point::geometry) AS lon, ST_Y(confirmed_point::geometry) AS lat FROM reports WHERE id=:id"),
+            {"id": r2},
+        ).mappings().one()
+        issue_id = new_issue(connection, rep1, None, "Initial test issue")
+        link(connection, rep1, issue_id, None, "new", "First report", True)
+        link(connection, rep2, issue_id, None, "reviewed_duplicate", "Second report", True)
+        rev = connection.execute(text("SELECT row_version FROM issues WHERE id=:id"), {"id": issue_id}).scalar_one()
+        assert refresh(connection, issue_id, rev) is True
+
+    # Before deduplication: both reports appear, each has duplicate_count == 1 and the canonical score.
+    before_list = client.get("/api/v1/complaints", params={"search": marker}, headers=headers).json()["items"]
+    assert len(before_list) == 2
+    score_before = before_list[0]["priority_score"]
+    assert score_before is not None
+    assert before_list[0]["duplicate_count"] == 1
+
+    # Keep the NEWER report (r2) and deduplicate the older one (r1) — worst case for age + reporter reset.
+    res = client.post(f"/api/v1/reports/{r2}/deduplicate-keep-one", headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["deleted_count"] == 1
+
+    # Force a fresh priority recomputation to verify the worker won't reset the score later either.
+    with engine.begin() as connection:
+        issue_row = connection.execute(
+            text("SELECT row_version, report_count, eligible_reporter_count, first_accepted_at FROM issues WHERE id=:id"),
+            {"id": issue_id},
+        ).mappings().one()
+        assert issue_row["report_count"] == 2
+        assert issue_row["eligible_reporter_count"] == 2
+        assert issue_row["first_accepted_at"] == older_time
+        assert refresh(connection, issue_id, issue_row["row_version"]) is True
+
+    after_list = client.get("/api/v1/complaints", params={"search": marker}, headers=headers).json()["items"]
+    assert [item["id"] for item in after_list] == [str(r2)]
+    assert after_list[0]["duplicate_count"] == 0
+    assert after_list[0]["priority_score"] == pytest.approx(score_before, abs=0.1)
+
+    detail = client.get(f"/api/v1/complaints/{r2}", headers=headers).json()
+    assert detail["duplicate_count"] == 0
+    assert detail["priority_score"] == pytest.approx(score_before, abs=0.1)
+    assert detail["priority_breakdown"]["eligible_reporters"] == 2
+    assert detail["priority_breakdown"]["report_count"] == 2

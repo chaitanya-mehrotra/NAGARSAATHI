@@ -14,110 +14,20 @@ export interface StoredUser {
   created_at?: string;
 }
 
-export interface PriorityEvaluation {
+export interface PriorityBreakdown {
   score: number;
   band: "critical" | "high" | "medium" | "low";
-  zone_weight: number;
-  reasons: string[];
-}
-
-export function calculatePriorityScore(complaint: any): PriorityEvaluation {
-  let base = 60;
-  const reasons: string[] = [];
-  const desc = (complaint.description || "").toLowerCase();
-  const issueType = complaint.issue_type || complaint.claimed_category || "pothole";
-  const seriousness = complaint.seriousness || (
-    issueType === "electric_pole_fallen" || desc.includes("electric pole") || desc.includes("live wire") || desc.includes("sparking")
-      ? "critical_hazard"
-      : desc.includes("small") || desc.includes("minor") || desc.includes("shallow")
-      ? "minor"
-      : "standard"
-  );
-
-  // 1. Seriousness Factor (Electric pole fallen is highest priority; small pothole is lowest)
-  if (issueType === "electric_pole_fallen" || seriousness === "critical_hazard" || desc.includes("electric pole") || desc.includes("live wire")) {
-    base = 95;
-    reasons.push("Critical life hazard: electric pole fallen / live wire (95 pts seriousness)");
-  } else if (issueType === "both") {
-    base = 80;
-    reasons.push("Compound road hazard: crater and flooding (80 pts seriousness)");
-  } else if (issueType === "waterlogging") {
-    base = 75;
-    reasons.push("Major waterlogging transit disruption (75 pts seriousness)");
-  } else if (issueType === "pothole") {
-    if (seriousness === "minor" || desc.includes("small") || desc.includes("minor") || desc.includes("shallow")) {
-      base = 40;
-      reasons.push("Small surface pothole (40 pts lower seriousness)");
-    } else {
-      base = 65;
-      reasons.push("Deep road surface crater hazard (65 pts seriousness)");
-    }
-  } else if (issueType === "garbage_accumulation") {
-    base = 50;
-    reasons.push("Civic sanitation obstruction (50 pts seriousness)");
-  } else if (issueType === "streetlight_failure") {
-    base = 48;
-    reasons.push("Night visibility streetlight defect (48 pts seriousness)");
-  }
-
-  // 2. Number of Complaints Factor (Multiple citizen reports increase priority)
-  const complaintCount = (complaint.duplicate_count || 0) + 1;
-  const complaintVolumeBoost = Math.min(30.0, (complaintCount - 1) * 8.5);
-  if (complaintCount > 1) {
-    reasons.push(`${complaintCount} citizen complaints on this incident (+${complaintVolumeBoost.toFixed(1)} volume boost)`);
-  }
-
-  // 3. Bangalore Heavy-Traffic Corridor Multipliers
-  let zone_weight = 1.0;
-  const lat = complaint.latitude;
-  const lon = complaint.longitude;
-  if (lat && lon) {
-    // Silk Board junction / Central Silk Board corridor
-    if (lat >= 12.910 && lat <= 12.925 && lon >= 77.615 && lon <= 77.635) {
-      zone_weight = 1.25;
-      reasons.push("Silk Board heavy traffic bottleneck corridor (1.25x priority weight)");
-    }
-    // Koramangala 80 Feet Road commercial arterial corridor
-    else if (lat >= 12.925 && lat <= 12.945 && lon >= 77.615 && lon <= 77.640) {
-      zone_weight = 1.15;
-      reasons.push("Koramangala commercial transit corridor (1.15x weight)");
-    }
-    // HSR Layout arterial sectors
-    else if (lat >= 12.900 && lat <= 12.920 && lon >= 77.635 && lon <= 77.660) {
-      zone_weight = 1.10;
-      reasons.push("HSR Layout density sector corridor (1.10x weight)");
-    }
-  }
-
-  let urgencyBoost = 0;
-  if (complaint.priority === "urgent") {
-    urgencyBoost = 15;
-    reasons.push("Municipal urgent dispatch (+15 pts)");
-  } else if (complaint.priority === "high") {
-    urgencyBoost = 10;
-    reasons.push("High priority triage (+10 pts)");
-  } else if (complaint.priority === "low") {
-    urgencyBoost = -10;
-    reasons.push("Low priority flag (-10 pts)");
-  }
-
-  // 4. Suspicious Mismatch Penalty (Less priority if flagged by YOLO validation)
-  let penalty = 0;
-  if (complaint.is_suspicious) {
-    penalty = 35;
-    reasons.push("Model detection mismatch penalty (-35 pts priority hold pending inspection)");
-  }
-
-  const rawScore = (base + urgencyBoost + complaintVolumeBoost) * zone_weight - penalty;
-  const score = Math.min(100, Math.max(10, Math.round(rawScore * 10) / 10));
-
-  let band: "critical" | "high" | "medium" | "low" = "medium";
-  if (score >= 90) band = "critical";
-  else if (score >= 75) band = "high";
-  else if (score >= 55) band = "medium";
-  else band = "low";
-
-  return { score, band, zone_weight, reasons };
+  factors: Record<string, number>;
+  contributions: Record<string, number>;
+  flags: string[];
+  age_hours: number;
+  overdue: boolean;
+  urgency_source: string;
+  policy_version: string;
+  computed_at: string;
+  eligible_reporters?: number | null;
+  report_count?: number | null;
+  zone_traffic_weight?: number | null;
 }
 
 export interface YoloDetection {
@@ -376,9 +286,6 @@ export async function request(path: string, options: RequestInit = {}): Promise<
           if (body.status) item.status = body.status;
           if (body.priority) item.priority = body.priority;
           if (body.priority_reason) item.priority_reason = body.priority_reason;
-          const pe = calculatePriorityScore(item);
-          item.priority_score = pe.score;
-          item.priority_band = pe.band;
           return item;
         }
       }
@@ -457,11 +364,9 @@ export async function request(path: string, options: RequestInit = {}): Promise<
         duplicate_count: 0,
         created_at: new Date().toISOString(),
         photo_url: body.media_ids?.[0] ? `/api/v1/media/${body.media_ids[0]}` : "",
+        priority_score: null,
+        priority_band: null,
       };
-      const pe = calculatePriorityScore(newReport);
-      newReport.priority_score = pe.score;
-      newReport.priority_band = pe.band;
-      newReport.priority_reason = pe.reasons.join(" · ");
       localDemoComplaints.unshift(newReport);
       return newReport;
     }
@@ -475,9 +380,6 @@ export async function request(path: string, options: RequestInit = {}): Promise<
       const deleted = before - localDemoComplaints.length || 2;
       if (primary) {
         primary.duplicate_count = 0;
-        const pe = calculatePriorityScore(primary);
-        primary.priority_score = pe.score;
-        primary.priority_band = pe.band;
       }
       return {
         status: "ok",
