@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
+from app.bengaluru_coverage import VERSION as BENGALURU_BOUNDARY_VERSION
 from app.domain.enums import Role
 from app.domain.report_status import (
     DISPLAY_STATUS_SQL,
@@ -17,12 +18,22 @@ from app.domain.report_status import (
     REPORT_WITH_ISSUE_SQL,
 )
 from app.domain.issues import event as issue_event
+from app.domain.priority import refresh as refresh_priority
 from app.intake import report_detail
 from app.intake_schemas import Actor
 from app.routes.auth_routes import CurrentActor
 
 router = APIRouter(prefix="/api/v1", tags=["Complaints & Moderation"])
 compat_router = APIRouter(tags=["UI Compatibility"])
+VOTABLE_STATUSES = {"awaiting_review", "open", "in_progress"}
+VOTE_SUMMARY_SQL = """
+    count(v.voter_id) AS upvote_count,
+    COALESCE(bool_or(v.voter_id = :viewer), false) AS upvoted
+"""
+
+
+class ComplaintUpvote(BaseModel):
+    upvoted: bool
 
 
 def _parse_day(value: str, field: str) -> date | None:
@@ -211,11 +222,35 @@ def list_complaints(
     offset: int = 0,
     limit: int = 40,
     mine: bool = False,
+    area: str = "",
+    latitude: Annotated[float | None, Query(ge=-90, le=90)] = None,
+    longitude: Annotated[float | None, Query(ge=-180, le=180)] = None,
+    radius_km: Annotated[float, Query(ge=0.1, le=25)] = 2,
 ) -> dict[str, Any]:
     """Compatibility query endpoint for Chaitanya's UI complaints list & map."""
     with request.app.state.engine.connect() as connection:
         conditions = ["r.deleted_at IS NULL"]
-        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        params: dict[str, Any] = {"limit": limit, "offset": offset, "viewer": actor.id}
+        if (latitude is None) != (longitude is None):
+            raise HTTPException(422, "Latitude and longitude must be provided together")
+        if area:
+            conditions.append("""
+                EXISTS (
+                    SELECT 1 FROM areas a WHERE a.code = :area
+                      AND (a.id = r.area_id OR (
+                          a.boundary_version = :city_version
+                          AND ST_Covers(a.geom, r.confirmed_point::geometry)
+                      ))
+                )
+            """)
+            params["area"] = area
+            params["city_version"] = BENGALURU_BOUNDARY_VERSION
+        if latitude is not None:
+            conditions.append("""
+                ST_DWithin(r.confirmed_point,
+                    ST_SetSRID(ST_MakePoint(:longitude, :latitude), 4326)::geography, :radius)
+            """)
+            params.update(latitude=latitude, longitude=longitude, radius=radius_km * 1000)
 
         if mine:
             conditions.append("r.reporter_id = :user_id")
@@ -271,6 +306,7 @@ def list_complaints(
                 m.id as media_id,
                 u.display_name as citizen_name,
                 ps.score as priority_score,
+                votes.upvote_count, votes.upvoted, r.reporter_id = :viewer AS own_report,
                 CASE WHEN i.critical_override THEN 'critical' ELSE ps.band END as priority_band,
                 COALESCE(i.report_count, 0) as issue_report_count,
                 COALESCE(i.eligible_reporter_count, 0) as eligible_reporter_count,
@@ -284,12 +320,18 @@ def list_complaints(
                 ), 0) as duplicate_count
             FROM reports r
             LEFT JOIN users u ON u.id = r.reporter_id
-            LEFT JOIN media m ON m.report_id = r.id AND m.processing_state = 'ready'
+            LEFT JOIN LATERAL (
+                SELECT id FROM media WHERE report_id = r.id AND processing_state = 'ready'
+                ORDER BY id LIMIT 1
+            ) m ON true
             LEFT JOIN issue_report_links irl ON irl.report_id = r.id AND irl.active
             LEFT JOIN issues i ON i.id = irl.issue_id
             LEFT JOIN priority_snapshots ps ON ps.id = i.current_priority_snapshot_id
+            CROSS JOIN LATERAL (
+                SELECT {VOTE_SUMMARY_SQL} FROM complaint_upvotes v WHERE v.report_id = r.id
+            ) votes
             WHERE {where_clause}
-            ORDER BY {order_clause}
+            ORDER BY {order_clause}, r.id
             LIMIT :limit OFFSET :offset
         """
         rows = connection.execute(text(select_query), params).mappings().all()
@@ -297,6 +339,11 @@ def list_complaints(
         items = []
         for row in rows:
             item = dict(row)
+            item["can_upvote"] = (
+                not item.pop("own_report")
+                and (item["upvoted"] or item["status"] in VOTABLE_STATUSES)
+                and not any(grant.role != Role.CITIZEN for grant in actor.grants)
+            )
             item["id"] = str(item["id"])
             item["is_suspicious"] = bool(item.get("is_suspicious", False))
             item["suspicious_reason"] = item.get("suspicious_reason")
@@ -330,6 +377,18 @@ def get_complaint_detail(report_id: UUID, request: Request, actor: CurrentActor)
         out["longitude"] = detail.location.longitude if detail.location else None
         out["photo_url"] = f"/api/v1/media/{detail.media[0].id}/content" if detail.media else None
         out["created_at"] = detail.received_at.isoformat()
+        out.update(connection.execute(
+            text(f"SELECT {VOTE_SUMMARY_SQL} FROM complaint_upvotes v WHERE v.report_id = :id"),
+            {"id": report_id, "viewer": actor.id},
+        ).mappings().one())
+        out["can_upvote"] = (
+            not any(grant.role != Role.CITIZEN for grant in actor.grants)
+            and connection.execute(
+                text("SELECT reporter_id != :viewer FROM reports WHERE id = :id"),
+                {"id": report_id, "viewer": actor.id},
+            ).scalar_one()
+            and (out["upvoted"] or out["status"] in VOTABLE_STATUSES)
+        )
 
         duplicate_count = 0
         priority_score: float | None = None
@@ -365,6 +424,7 @@ def get_complaint_detail(report_id: UUID, request: Request, actor: CurrentActor)
                     "policy_version": pv.policy_version,
                     "computed_at": pv.computed_at.isoformat(),
                     "eligible_reporters": pv.inputs.get("eligible_reporters"),
+                    "citizen_upvotes": pv.inputs.get("citizen_upvotes"),
                     "report_count": pv.inputs.get("report_count"),
                     "zone_traffic_weight": pv.inputs.get("zone_traffic_weight", 1.0),
                 }
@@ -373,6 +433,45 @@ def get_complaint_detail(report_id: UUID, request: Request, actor: CurrentActor)
         out["priority_band"] = priority_band
         out["priority_breakdown"] = priority_breakdown
         return out
+
+
+@router.put("/complaints/{report_id}/upvote")
+def set_complaint_upvote(
+    report_id: UUID, body: ComplaintUpvote, request: Request, actor: CurrentActor
+) -> dict[str, Any]:
+    if any(grant.role != Role.CITIZEN for grant in actor.grants):
+        raise HTTPException(403, "Upvotes are available to citizen accounts")
+    with request.app.state.engine.begin() as connection:
+        params = {"id": report_id, "viewer": actor.id}
+        report = connection.execute(
+            text(f"""
+                SELECT r.reporter_id, {DISPLAY_STATUS_SQL} AS status,
+                       i.id AS issue_id, i.row_version
+                FROM {REPORT_WITH_ISSUE_SQL}
+                WHERE r.id = :id AND r.deleted_at IS NULL
+            """),
+            params,
+        ).mappings().one_or_none()
+        if report is None:
+            raise HTTPException(404, "Complaint not found")
+        if report["reporter_id"] == actor.id:
+            raise HTTPException(403, "You cannot upvote your own complaint")
+        if body.upvoted:
+            if report["status"] not in VOTABLE_STATUSES:
+                raise HTTPException(409, "This complaint is closed to new upvotes")
+            mutation = """
+                INSERT INTO complaint_upvotes (report_id, voter_id) VALUES (:id, :viewer)
+                ON CONFLICT DO NOTHING
+            """
+        else:
+            mutation = "DELETE FROM complaint_upvotes WHERE report_id = :id AND voter_id = :viewer"
+        changed = connection.execute(text(mutation), params).rowcount
+        if changed and report["issue_id"] is not None:
+            refresh_priority(connection, report["issue_id"], report["row_version"])
+        return dict(connection.execute(
+            text(f"SELECT {VOTE_SUMMARY_SQL} FROM complaint_upvotes v WHERE v.report_id = :id"),
+            params,
+        ).mappings().one())
 
 
 @compat_router.patch("/complaints/{report_id}")

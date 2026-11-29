@@ -18,7 +18,7 @@ def main() -> None:
         config.raise_for_status()
         assert config.json()["synthetic"] is True
         assert len(config.json()["categories"]) == 5
-        assert len(config.json()["pilot"]["service_areas"]) == 6
+        assert len(config.json()["pilot"]["service_areas"]) == 5
     print("Real HTTP smoke passed: API liveness, PostGIS/storage readiness, web and API proxy.")
 
 

@@ -23,7 +23,7 @@ class AreaAssignment(BaseModel):
 
 
 def assign_area(connection: Connection, pilot_id: UUID, point: IssuePoint) -> AreaAssignment:
-    """Assign an already confirmed canonical pin, never infer position from address text."""
+    """Assign a confirmed pin within the report's boundary version, including historical versions."""
     if point.longitude is None or point.latitude is None:
         return AreaAssignment(state="needs_review", reason="missing_coordinates")
     if not point.confirmed:
@@ -41,7 +41,7 @@ def assign_area(connection: Connection, pilot_id: UUID, point: IssuePoint) -> Ar
               AND effective_to IS NULL AND ST_Covers(geom, point.geom)
             ORDER BY code COLLATE "C" LIMIT 1
         ) a ON true
-        WHERE p.id = :pilot AND p.enabled
+        WHERE p.id = :pilot
     """),
             {"pilot": pilot_id, "lon": point.longitude, "lat": point.latitude},
         )

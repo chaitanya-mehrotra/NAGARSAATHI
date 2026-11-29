@@ -36,6 +36,14 @@ def test_exact_worked_examples(n, age, expected):
     assert sum(result.contributions.values()) == pytest.approx(expected)
 
 
+def test_citizen_upvote_boost_is_capped():
+    assert score(inputs(citizen_upvotes=1), POLICY).score == 51.5
+    assert score(inputs(citizen_upvotes=10), POLICY).score == 56
+    result = score(inputs(citizen_upvotes=100), POLICY)
+    assert result.score == 56
+    assert result.contributions["citizen_upvotes"] == 5
+
+
 @pytest.mark.parametrize(
     "weights",
     [

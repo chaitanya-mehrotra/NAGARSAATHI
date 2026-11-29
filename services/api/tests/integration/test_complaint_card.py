@@ -111,6 +111,11 @@ def test_deduplicate_keep_one_preserves_issue_priority_score_and_reporter_suppor
                     "ts": ts,
                 },
             )
+            connection.execute(text("""
+                INSERT INTO media (report_id, owner_id, storage_key, original_sha256, mime,
+                                   width, height, byte_size, processing_state, completed_at)
+                VALUES (:report, :owner, :key, repeat('a', 64), 'image/jpeg', 1, 1, 1, 'ready', now())
+            """), {"report": rid, "owner": uid, "key": f"fixture/{rid}"})
         rep1 = connection.execute(
             text("SELECT *, ST_X(confirmed_point::geometry) AS lon, ST_Y(confirmed_point::geometry) AS lat FROM reports WHERE id=:id"),
             {"id": r1},
@@ -131,6 +136,28 @@ def test_deduplicate_keep_one_preserves_issue_priority_score_and_reporter_suppor
     score_before = before_list[0]["priority_score"]
     assert score_before is not None
     assert before_list[0]["duplicate_count"] == 1
+
+    citizen = client.post("/api/v1/auth/demo-login", json={"account_type": "citizen"}).json()
+    citizen_headers = {"Authorization": f"Bearer {citizen['access_token']}"}
+    for filters, expected in [
+        ({"area": "south_central"}, 2),
+        ({"area": "southwest"}, 0),
+        ({"latitude": 12.917, "longitude": 77.623, "radius_km": 1}, 2),
+        ({"latitude": 13, "longitude": 77.623, "radius_km": 1}, 0),
+    ]:
+        filtered = client.get("/api/v1/complaints", params={"search": marker, **filters}, headers=citizen_headers)
+        assert filtered.json()["total"] == expected
+
+    for report_id in (r1, r1, r2):
+        vote = client.put(f"/api/v1/complaints/{report_id}/upvote", json={"upvoted": True}, headers=citizen_headers)
+        assert vote.status_code == 200, vote.text
+        assert vote.json() == {"upvoted": True, "upvote_count": 1}
+    voted = client.get(f"/api/v1/complaints/{r2}", headers=headers).json()
+    assert voted["priority_breakdown"]["contributions"]["citizen_upvotes"] == 0.5
+    assert voted["priority_score"] == pytest.approx(score_before + 0.5, abs=0.1)
+    for report_id in (r1, r2):
+        vote = client.put(f"/api/v1/complaints/{report_id}/upvote", json={"upvoted": False}, headers=citizen_headers)
+        assert vote.json() == {"upvoted": False, "upvote_count": 0}
 
     # Keep the NEWER report (r2) and deduplicate the older one (r1) — worst case for age + reporter reset.
     res = client.post(f"/api/v1/reports/{r2}/deduplicate-keep-one", headers=headers)

@@ -111,6 +111,17 @@ def snapshot(
         first_accepted_at=issue["first_accepted_at"],
         category=issue["category_code"],
         eligible_reporters=eligible,
+        citizen_upvotes=connection.execute(
+            text("""
+                SELECT count(DISTINCT v.voter_id)
+                FROM issue_report_links l
+                JOIN reports r ON r.id=l.report_id
+                JOIN complaint_upvotes v ON v.report_id=r.id
+                JOIN users u ON u.id=v.voter_id
+                WHERE l.issue_id=:id AND l.active AND r.deleted_at IS NULL AND u.active
+            """),
+            {"id": issue["id"]},
+        ).scalar_one(),
         severity_override=issue["severity_override"],
         urgency_override=issue["urgency_override"],
         critical_override=issue["critical_override"],

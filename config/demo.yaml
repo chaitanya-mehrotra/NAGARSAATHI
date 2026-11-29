@@ -2,17 +2,17 @@ schema_version: "1"
 synthetic: true
 pilot:
   code: bengaluru_southeast_v1
-  name: Southeast Bengaluru pilot
+  name: Greater Bengaluru
   timezone: Asia/Kolkata
-  boundary_version: demo-envelope-v1
+  boundary_version: gba-369-2025
   boundary_reviewed: false
   bbox_wgs84:
-    west: 77.60
-    south: 12.90
-    east: 77.69
-    north: 12.96
+    west: 77.459880
+    south: 12.833491
+    east: 77.784064
+    north: 13.142620
   service_areas:
-    [Southwest, South Central, Southeast, Northwest, North Central, Northeast]
+    [Bengaluru Central, Bengaluru East, Bengaluru North, Bengaluru South, Bengaluru West]
 categories:
   - code: pothole
     label: Pothole

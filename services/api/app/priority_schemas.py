@@ -38,6 +38,7 @@ class ScoreInputs(Contract):
     first_accepted_at: AwareDatetime
     category: str
     eligible_reporters: int = Field(ge=0)
+    citizen_upvotes: int = Field(default=0, ge=0)
     recent_reporters: int = Field(default=0, ge=0)
     severity_override: float | None = Field(default=None, allow_inf_nan=False)
     urgency_override: float | None = Field(default=None, allow_inf_nan=False)

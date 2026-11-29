@@ -2,6 +2,9 @@ import math
 
 from app.priority_schemas import Policy, Score, ScoreInputs
 
+UPVOTE_POINT_VALUE = 0.5
+UPVOTE_BOOST_CAP = 5.0
+
 
 def clamp(value: float) -> float:
     return min(1.0, max(0.0, value))
@@ -52,7 +55,11 @@ def score(inputs: ScoreInputs, policy: Policy) -> Score:
     if zone_weight > 1.0:
         flags.append(f"traffic_heavy_zone_boost_{int(round((zone_weight - 1.0) * 100))}_pct")
     base_sum = sum(contributions.values())
-    total = round(min(100.0, max(0.0, base_sum * zone_weight)), 2)
+    upvote_boost = min(UPVOTE_BOOST_CAP, inputs.citizen_upvotes * UPVOTE_POINT_VALUE)
+    if upvote_boost:
+        factors["citizen_upvotes"] = upvote_boost / UPVOTE_BOOST_CAP
+        contributions["citizen_upvotes"] = upvote_boost
+    total = round(min(100.0, max(0.0, base_sum * zone_weight + upvote_boost)), 2)
     return Score(
         score=total,
         band="critical"

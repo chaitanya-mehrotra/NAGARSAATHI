@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+import json
 from uuid import uuid4
 
 import yaml
@@ -7,7 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 from starlette.exceptions import HTTPException
 from starlette.responses import Response
 
@@ -145,9 +146,25 @@ def create_app(
 
     @application.get("/api/v1/config/boundaries")
     def boundaries() -> dict[str, object]:
-        import json
-
-        return dict(json.loads((current.config_file.parent / "areas.geojson").read_text()))
+        with application.state.engine.connect() as connection:
+            areas = connection.execute(text("""
+                SELECT a.code, a.display_name, a.boundary_version, ST_AsGeoJSON(a.geom) AS geometry
+                FROM areas a JOIN pilots p ON p.id=a.pilot_id AND p.boundary_version=a.boundary_version
+                WHERE p.code=:pilot AND p.enabled AND a.effective_to IS NULL
+                ORDER BY a.display_name
+            """), {"pilot": current.pilot_code}).mappings().all()
+        return {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"code": area["code"], "name": area["display_name"],
+                                   "boundary_version": area["boundary_version"]},
+                    "geometry": json.loads(area["geometry"]),
+                }
+                for area in areas
+            ],
+        }
 
     return application
 

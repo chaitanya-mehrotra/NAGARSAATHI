@@ -4,6 +4,7 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+from app.bengaluru_coverage import VERSION, activate_bengaluru_coverage
 from app.demo_seed import seed_foundation
 from app.domain.geography import IssuePoint, assign_area, verify_area_partition
 from app.settings import PROJECT_ROOT, Settings
@@ -13,6 +14,40 @@ from sqlalchemy import Connection, Engine, text
 
 def pilot_id(db: Connection) -> UUID:
     return db.exec_driver_sql("SELECT id FROM pilots").scalar_one()
+
+
+def test_city_expansion_reopens_covered_reports_for_review(db: Connection) -> None:
+    previous = pilot_id(db)
+    reporter = db.exec_driver_sql("SELECT id FROM users LIMIT 1").scalar_one()
+    points = {"west": (77.510888, 12.9682), "outside": (77.3, 12.8)}
+    for reference, (lon, lat) in points.items():
+        db.execute(text("""
+            INSERT INTO reports (public_reference, reporter_id, description, claimed_category,
+                                 state, confirmed_point, pilot_id, boundary_version, location_evidence)
+            VALUES (:reference, :reporter, 'Coverage test', 'pothole', 'out_of_scope',
+                    ST_SetSRID(ST_MakePoint(:lon, :lat), 4326)::geography,
+                    :pilot, 'demo-envelope-v1', '{"reason":"outside_pilot"}')
+        """), {"reference": reference, "reporter": reporter, "lon": lon, "lat": lat, "pilot": previous})
+
+    assert activate_bengaluru_coverage(db) == 1
+    assert activate_bengaluru_coverage(db) == 0
+    city = db.exec_driver_sql("SELECT id FROM pilots WHERE enabled").scalar_one()
+    assert verify_area_partition(db, city) == {
+        "area_count": 5, "exact_coverage": True, "no_interior_overlap": True,
+    }
+    state = db.exec_driver_sql("""
+        SELECT r.public_reference, r.state, a.code, r.boundary_version
+        FROM reports r LEFT JOIN areas a ON a.id=r.area_id
+        WHERE r.public_reference IN ('west', 'outside') ORDER BY r.public_reference
+    """).all()
+    assert state == [
+        ("outside", "out_of_scope", None, "demo-envelope-v1"),
+        ("west", "awaiting_review", "gba_west", VERSION),
+    ]
+    west = IssuePoint(longitude=points["west"][0], latitude=points["west"][1], confirmed=True)
+    assert assign_area(db, city, west).area_code == "gba_west"
+    legacy = IssuePoint(longitude=77.615, latitude=12.915, confirmed=True)
+    assert assign_area(db, previous, legacy).area_code == "southwest"
 
 
 @pytest.mark.parametrize(

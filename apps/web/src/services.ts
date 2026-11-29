@@ -35,6 +35,7 @@ export interface PriorityBreakdown {
   policy_version: string;
   computed_at: string;
   eligible_reporters?: number | null;
+  citizen_upvotes?: number | null;
   report_count?: number | null;
   zone_traffic_weight?: number | null;
 }

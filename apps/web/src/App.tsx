@@ -208,6 +208,14 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
   const [search, setSearch] = useState<string>("");
+  const [complaintArea, setComplaintArea] = useState("");
+  const [complaintAreas, setComplaintAreas] = useState<{ code: string; name: string }[]>([]);
+  const [nearby, setNearby] = useState<{ latitude: number; longitude: number } | null>(null);
+  const [radiusKm, setRadiusKm] = useState("2");
+  const [locating, setLocating] = useState(false);
+  const [locationError, setLocationError] = useState("");
+  const locationRequest = useRef(0);
+  const [voting, setVoting] = useState(false);
   const [issue, setIssue] = useState<string>("");
   const [status, setStatus] = useState<string>("");
   const [date, setDate] = useState<string>("");
@@ -345,6 +353,17 @@ export function App() {
     };
   }, [onLocationStep, form.latitude, form.longitude, lang]);
 
+  useEffect(() => {
+    if (user?.role !== "citizen") return;
+    let active = true;
+    request("/api/v1/config/boundaries").then((data) => {
+      if (active) setComplaintAreas(data.features.map((feature: { properties: { code: string; name: string } }) => feature.properties));
+    }).catch(() => {
+      if (active) setComplaintAreas([]);
+    });
+    return () => { active = false; };
+  }, [user]);
+
   // Fetch complaints and metrics
   useEffect(() => {
     let active = true;
@@ -361,6 +380,12 @@ export function App() {
       limit: "40",
       mine: String(page === "My Reports"),
     });
+    if (user?.role === "citizen" && complaintArea) params.set("area", complaintArea);
+    if (user?.role === "citizen" && nearby) {
+      params.set("latitude", String(nearby.latitude));
+      params.set("longitude", String(nearby.longitude));
+      params.set("radius_km", radiusKm);
+    }
 
     const timer = setTimeout(() => {
       // The counters are public; the list itself needs an account.
@@ -390,7 +415,7 @@ export function App() {
       active = false;
       clearTimeout(timer);
     };
-  }, [search, issue, status, date, until, sort, page, offset, refresh, user]);
+  }, [search, issue, status, date, until, sort, page, offset, refresh, user, complaintArea, nearby, radiusKm]);
 
   // A different account (or none) must not see the previous one's list, drawer or draft report.
   const sessionKey = user?.id ?? null;
@@ -404,6 +429,11 @@ export function App() {
     setTotal(null);
     setSelected(null);
     setDetail(null);
+    locationRequest.current += 1;
+    setComplaintArea("");
+    setNearby(null);
+    setLocating(false);
+    setLocationError("");
     setForm(fresh());
     setStep(1);
     setSuccess(null);
@@ -730,13 +760,62 @@ export function App() {
     returnFocus.current?.focus();
   };
 
-  const filterActive = search || issue || status || date || until;
+  const clearNearby = () => {
+    locationRequest.current += 1;
+    setNearby(null);
+    setLocating(false);
+    setLocationError("");
+  };
+
+  const findNearby = () => {
+    if (!navigator.geolocation) {
+      setLocationError(t("filter.locationFailed"));
+      return;
+    }
+    const attempt = ++locationRequest.current;
+    setLocating(true);
+    setLocationError("");
+    navigator.geolocation.getCurrentPosition(({ coords }) => {
+      if (attempt !== locationRequest.current) return;
+      setNearby({ latitude: coords.latitude, longitude: coords.longitude });
+      setComplaintArea("");
+      setOffset(0);
+      setLocating(false);
+    }, () => {
+      if (attempt !== locationRequest.current) return;
+      setLocating(false);
+      setLocationError(t("filter.locationFailed"));
+    }, { timeout: 10000, maximumAge: 60000 });
+  };
+
+  const voteForComplaint = async (id: string, upvoted: boolean) => {
+    setVoting(true);
+    try {
+      const vote = await request(`/api/v1/complaints/${id}/upvote`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ upvoted }),
+      });
+      setRows((current) => current.map((row) => row.id === id ? { ...row, ...vote } : row));
+      setDetail((current: any) => current?.id === id ? { ...current, ...vote } : current);
+      reload();
+    } catch {
+      notify(t("vote.failed"));
+    } finally {
+      setVoting(false);
+    }
+  };
+
+  const filterActive = search || issue || status || date || until || complaintArea || nearby;
   const clearFilters = () => {
     setSearch("");
     setIssue("");
     setStatus("");
     setDate("");
     setUntil("");
+    setComplaintArea("");
+    clearNearby();
+    setOffset(0);
   };
 
   const statIcons = [FileText, Construction, Droplets, CheckCheck];
@@ -1518,6 +1597,31 @@ export function App() {
 
                 {/* FILTER BAR */}
                 <div className="filter-bar">
+                  {user?.role === "citizen" && (
+                    <div className="complaint-location-filters">
+                      <select aria-label={t("filter.areaAria")} value={complaintArea} onChange={(e) => {
+                        clearNearby();
+                        setComplaintArea(e.target.value);
+                        setOffset(0);
+                      }}>
+                        <option value="">{t("filter.allAreas")}</option>
+                        {complaintAreas.map(({ code, name }) => <option key={code} value={code}>{name}</option>)}
+                      </select>
+                      <button type="button" className="secondary" disabled={locating} aria-pressed={!!nearby}
+                        onClick={nearby ? () => { clearNearby(); setOffset(0); } : findNearby}>
+                        {t(locating ? "filter.locating" : nearby ? "filter.clearNearby" : "filter.nearby")}
+                      </button>
+                      {nearby && (
+                        <select aria-label={t("filter.radius")} value={radiusKm} onChange={(e) => {
+                          setRadiusKm(e.target.value);
+                          setOffset(0);
+                        }}>
+                          {[1, 2, 5, 10, 15, 25].map((km) => <option key={km} value={km}>{t("filter.km", { km })}</option>)}
+                        </select>
+                      )}
+                      {locationError && <span role="status">{locationError}</span>}
+                    </div>
+                  )}
                   <div className="search-box">
                     <Search size={17} />
                     <input
@@ -1746,6 +1850,7 @@ export function App() {
                                 <i />
                                 {statusName(r.status || "open")}
                               </span>
+                              {!!r.upvote_count && <small>{t("vote.count", { count: r.upvote_count })}</small>}
                             </div>
                           </button>
                         );
@@ -1906,6 +2011,17 @@ export function App() {
             </div>
 
             <p className="review-description">{detail.description}</p>
+            {user?.role === "citizen" && (detail.can_upvote || detail.upvote_count > 0) && (
+              <div className="button-row">
+                {detail.can_upvote && (
+                  <button type="button" className="secondary" disabled={voting} aria-pressed={!!detail.upvoted}
+                    onClick={() => void voteForComplaint(detail.id, !detail.upvoted)}>
+                    {t(detail.upvoted ? "vote.remove" : "vote.add")}
+                  </button>
+                )}
+                <span aria-live="polite">{t("vote.count", { count: detail.upvote_count ?? 0 })}</span>
+              </div>
+            )}
 
             {detail.photo_url && (
               <AuthImage
@@ -1942,6 +2058,7 @@ export function App() {
                 R: "Independent reporters",
                 L: "Location exposure",
                 U: "Urgency",
+                citizen_upvotes: t("vote.priority"),
               };
               return (
                 <section className="drawer-panel">
@@ -1968,6 +2085,9 @@ export function App() {
                           {pb.eligible_reporters} independent reporter{pb.eligible_reporters === 1 ? "" : "s"}
                           {pb.report_count ? ` (${pb.report_count} linked report${pb.report_count === 1 ? "" : "s"})` : ""}
                         </li>
+                      )}
+                      {pb.citizen_upvotes != null && (
+                        <li>{t("vote.priorityCount", { count: pb.citizen_upvotes })}</li>
                       )}
                       {pb.flags.map((flag) => (
                         <li key={flag}>{flag.replaceAll("_", " ")}</li>

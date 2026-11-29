@@ -1907,6 +1907,14 @@ textarea,
 .audit-empty { padding: 16px 8px; color: var(--muted); }
 .link-button { background: none; border: 0; padding: 0; color: var(--nigam); text-decoration: underline; cursor: pointer; font: inherit; }
 
+.complaint-location-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-basis: 100%;
+}
+
 /* Reports page */
 .reports-page {
   --surface: var(--paper); /* no dark theme in the app: chart surface = card colour */

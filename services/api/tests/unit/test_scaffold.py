@@ -24,7 +24,7 @@ def test_public_config_and_health(tmp_path: Path) -> None:
         config = response.json()
         assert config["synthetic"] is True
         assert config["pilot"]["boundary_reviewed"] is False
-        assert len(config["pilot"]["service_areas"]) == 6
+        assert len(config["pilot"]["service_areas"]) == 5
         assert len(config["categories"]) == 5
 
 
