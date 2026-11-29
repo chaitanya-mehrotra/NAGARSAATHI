@@ -1,22 +1,25 @@
-"""Authentication routes for NAGARSAATHI V2 — Exclusively Google Sign-In & Session Management."""
+"""Authentication routes for NAGARSAATHI V2 — Phone OTP (Supabase), Google Sign-In & Session Management."""
 
 import hashlib
+import re
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 from uuid import UUID, uuid4
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 
 from app.auth import create_access_token, load_actor
 from app.domain.enums import Role
 from app.domain.report_status import DISPLAY_STATUS_SQL, DISPLAY_STATUSES, REPORT_WITH_ISSUE_SQL
 from app.intake_schemas import Actor
 from app.schemas import Contract
+from app.settings import Settings
 
 router = APIRouter(prefix="/api/v1", tags=["Authentication & Google Accounts"])
 compat_router = APIRouter(tags=["Frontend Compatibility"])
@@ -41,10 +44,15 @@ class GoogleAuthRequest(BaseModel):
     credential: str | None = Field(default=None, max_length=8192)  # Google ID token
 
 
+class PhoneAuthRequest(BaseModel):
+    access_token: str = Field(min_length=10, max_length=8192)  # Supabase access token (never logged)
+
+
 class UserProfile(Contract):
     id: UUID
     name: str
-    email: str
+    email: str | None = None
+    phone: str | None = None
     role: str
     created_at: datetime
 
@@ -55,8 +63,88 @@ class AuthResponse(Contract):
     user: UserProfile
 
 
+E164_PATTERN = re.compile(r"^\+[1-9]\d{7,14}$")
+
+
 def normalize_email(email: str) -> str:
     return email.strip().lower()
+
+
+def normalize_phone_e164(raw: str) -> str:
+    """Normalize a phone string returned by Supabase Auth into strict E.164 (+<digits>)."""
+    cleaned = re.sub(r"[\s\-()]+", "", raw.strip())
+    if cleaned and not cleaned.startswith("+"):
+        cleaned = "+" + cleaned
+    if not E164_PATTERN.fullmatch(cleaned):
+        raise HTTPException(401, "Verified phone number is not in a valid E.164 format")
+    return cleaned
+
+
+def format_phone_display(phone_e164: str) -> str:
+    """Readable display name for phone-only citizen accounts (e.g. +91 98765 43210)."""
+    if phone_e164.startswith("+91") and len(phone_e164) == 13:
+        return f"+91 {phone_e164[3:8]} {phone_e164[8:]}"
+    return phone_e164
+
+
+def phone_auth_configured(settings: Settings) -> bool:
+    return bool(settings.supabase_url.startswith("https://") and settings.supabase_publishable_key.strip())
+
+
+def _phone_columns_ready(connection: Connection) -> bool:
+    return bool(
+        connection.execute(
+            text("""
+                SELECT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'phone_e164'
+                )
+            """)
+        ).scalar_one()
+    )
+
+
+def verify_supabase_phone_token(access_token: str, settings: Settings) -> dict[str, Any]:
+    """Validate a Supabase access token against the configured Supabase project and confirm verified phone."""
+    if not phone_auth_configured(settings):
+        raise HTTPException(503, "Phone sign-in is not configured (set SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY)")
+    url = f"{settings.supabase_url.rstrip('/')}/auth/v1/user"
+    headers = {
+        "apikey": settings.supabase_publishable_key.strip(),
+        "Authorization": f"Bearer {access_token}",
+    }
+    try:
+        response = httpx.get(url, headers=headers, timeout=10.0)
+    except httpx.HTTPError as err:
+        raise HTTPException(503, "Phone verification service is temporarily unavailable") from err
+
+    if response.status_code in {401, 403}:
+        raise HTTPException(401, "Phone verification session is invalid or expired")
+    if response.status_code >= 500:
+        raise HTTPException(503, "Phone verification service is temporarily unavailable")
+    if response.status_code != 200:
+        raise HTTPException(401, "Phone verification could not be confirmed")
+
+    try:
+        data = response.json()
+    except ValueError as err:
+        raise HTTPException(503, "Phone verification returned an unreadable response") from err
+
+    raw_id = data.get("id")
+    raw_phone = data.get("phone")
+    phone_confirmed_at = data.get("phone_confirmed_at")
+    if not isinstance(raw_id, str) or not isinstance(raw_phone, str) or not phone_confirmed_at:
+        raise HTTPException(401, "A verified phone number is required")
+    try:
+        supabase_user_id = UUID(raw_id)
+    except ValueError as err:
+        raise HTTPException(401, "Invalid phone identity") from err
+
+    phone_e164 = normalize_phone_e164(raw_phone)
+    return {
+        "supabase_user_id": supabase_user_id,
+        "phone_e164": phone_e164,
+    }
 
 
 def demo_enabled(request: Request) -> bool:
@@ -116,10 +204,171 @@ def google_challenge(request: Request) -> dict[str, str]:
 @router.get("/auth/options")
 @compat_router.get("/auth/options")
 def auth_options(request: Request) -> dict[str, Any]:
+    settings = request.app.state.settings
+    phone_enabled = phone_auth_configured(settings)
     return {
-        "google_client_id": request.app.state.settings.google_client_id or None,
+        "google_client_id": settings.google_client_id or None,
         "demo_enabled": demo_enabled(request),
+        "phone_auth_enabled": phone_enabled,
+        "supabase_url": settings.supabase_url.rstrip("/") if phone_enabled else None,
+        "supabase_publishable_key": settings.supabase_publishable_key.strip() if phone_enabled else None,
     }
+
+
+@router.post("/auth/phone", response_model=AuthResponse)
+@compat_router.post("/auth/phone", response_model=AuthResponse)
+def phone_sign_in(body: PhoneAuthRequest, request: Request) -> AuthResponse:
+    """Citizen sign-in or sign-up via Supabase Phone OTP access token."""
+    settings = request.app.state.settings
+    verified = verify_supabase_phone_token(body.access_token, settings)
+    sb_uid: UUID = verified["supabase_user_id"]
+    phone_e164: str = verified["phone_e164"]
+
+    with request.app.state.engine.begin() as connection:
+        if not _phone_columns_ready(connection):
+            raise HTTPException(503, "Phone sign-in database migration has not been applied yet")
+
+        user = connection.execute(
+            text("""
+                SELECT id, auth_subject, display_name, email, phone_e164, supabase_user_id,
+                       COALESCE(role, 'citizen') AS user_role, created_at, active
+                FROM users
+                WHERE supabase_user_id = :sb_uid OR phone_e164 = :phone
+                ORDER BY (supabase_user_id = :sb_uid) DESC
+                LIMIT 1
+            """),
+            {"sb_uid": sb_uid, "phone": phone_e164},
+        ).mappings().first()
+
+        if user:
+            if not user["active"]:
+                raise HTTPException(403, "Account has been deactivated. Contact administration.")
+            if user["user_role"] != "citizen":
+                raise HTTPException(403, "Staff accounts cannot sign in with phone OTP")
+            user_id = user["id"]
+            user_role = user["user_role"]
+            auth_sub = user["auth_subject"]
+            name = user["display_name"]
+            email = user["email"]
+            created_at = user["created_at"]
+            connection.execute(
+                text("""
+                    UPDATE users
+                    SET supabase_user_id = :sb_uid, phone_e164 = :phone, phone_verified = true
+                    WHERE id = :id
+                """),
+                {"sb_uid": sb_uid, "phone": phone_e164, "id": user_id},
+            )
+        else:
+            user_id = uuid4()
+            user_role = "citizen"
+            auth_sub = f"phone:{sb_uid}"
+            name = format_phone_display(phone_e164)
+            email = None
+            created_at = datetime.now(UTC)
+            connection.execute(
+                text("""
+                    INSERT INTO users (
+                        id, auth_subject, display_name, email, role,
+                        email_verified, phone_e164, phone_verified, supabase_user_id, active
+                    )
+                    VALUES (
+                        :id, :sub, :name, NULL, 'citizen',
+                        false, :phone, true, :sb_uid, true
+                    )
+                """),
+                {"id": user_id, "sub": auth_sub, "name": name, "phone": phone_e164, "sb_uid": sb_uid},
+            )
+            connection.execute(
+                text("INSERT INTO user_roles (user_id, role) VALUES (:user_id, 'citizen')"),
+                {"user_id": user_id},
+            )
+
+    token = create_access_token(
+        subject=auth_sub,
+        secret=settings.jwt_secret,
+        email=email,
+        role=user_role,
+        expires_delta=timedelta(hours=settings.session_expire_hours),
+    )
+    return AuthResponse(
+        access_token=token,
+        user=UserProfile(
+            id=user_id,
+            name=name,
+            email=email,
+            phone=phone_e164,
+            role=user_role,
+            created_at=created_at,
+        ),
+    )
+
+
+@router.post("/auth/phone/link", response_model=UserProfile)
+@compat_router.post("/auth/phone/link", response_model=UserProfile)
+def link_phone_to_account(
+    body: PhoneAuthRequest,
+    request: Request,
+    actor: CurrentActor,
+) -> UserProfile:
+    """Link a verified Supabase phone identity to the currently signed-in citizen account."""
+    settings = request.app.state.settings
+    verified = verify_supabase_phone_token(body.access_token, settings)
+    sb_uid: UUID = verified["supabase_user_id"]
+    phone_e164: str = verified["phone_e164"]
+
+    with request.app.state.engine.begin() as connection:
+        if not _phone_columns_ready(connection):
+            raise HTTPException(503, "Phone sign-in database migration has not been applied yet")
+
+        current = connection.execute(
+            text("""
+                SELECT id, display_name, email, phone_e164, supabase_user_id,
+                       COALESCE(role, 'citizen') AS user_role, created_at, active
+                FROM users WHERE id = :id FOR UPDATE
+            """),
+            {"id": actor.id},
+        ).mappings().one()
+
+        if not current["active"]:
+            raise HTTPException(403, "Account has been deactivated. Contact administration.")
+        if current["user_role"] != "citizen":
+            raise HTTPException(403, "Staff accounts cannot link a citizen phone number")
+
+        conflict = connection.execute(
+            text("""
+                SELECT id FROM users
+                WHERE id <> :current_id
+                  AND (supabase_user_id = :sb_uid OR phone_e164 = :phone)
+                LIMIT 1
+            """),
+            {"current_id": actor.id, "sb_uid": sb_uid, "phone": phone_e164},
+        ).scalar_one_or_none()
+        if conflict is not None:
+            raise HTTPException(
+                409,
+                "This phone number is already linked to another NagarSaathi account.",
+            )
+
+        # Safe and idempotent on retry for the same account
+        if current["phone_e164"] != phone_e164 or current["supabase_user_id"] != sb_uid:
+            connection.execute(
+                text("""
+                    UPDATE users
+                    SET phone_e164 = :phone, phone_verified = true, supabase_user_id = :sb_uid
+                    WHERE id = :id
+                """),
+                {"phone": phone_e164, "sb_uid": sb_uid, "id": actor.id},
+            )
+
+        return UserProfile(
+            id=current["id"],
+            name=current["display_name"],
+            email=current["email"],
+            phone=phone_e164,
+            role=current["user_role"],
+            created_at=current["created_at"],
+        )
 
 
 @router.post("/auth/google", response_model=AuthResponse)
@@ -149,14 +398,17 @@ def google_sign_in(body: GoogleAuthRequest, request: Request) -> AuthResponse:
         ).scalar_one_or_none()
         if consumed is None:
             raise HTTPException(401, "Google sign-in expired or was already used. Try again")
+        has_phone = _phone_columns_ready(connection)
+        phone_col = "phone_e164" if has_phone else "NULL::text AS phone_e164"
         user = connection.execute(
-            text("""
-                SELECT id, auth_subject, display_name, email, COALESCE(role, 'citizen') as user_role, created_at, active
+            text(f"""
+                SELECT id, auth_subject, display_name, email, {phone_col}, COALESCE(role, 'citizen') as user_role, created_at, active
                 FROM users WHERE auth_subject=:sub OR email=:email
             """),
             {"sub": auth_sub, "email": email},
         ).mappings().first()
 
+        user_phone: str | None = None
         if user:
             if not user["active"]:
                 raise HTTPException(403, "Account has been deactivated. Contact administration.")
@@ -166,6 +418,7 @@ def google_sign_in(body: GoogleAuthRequest, request: Request) -> AuthResponse:
             user_role = user["user_role"]
             created_at = user["created_at"]
             name = user["display_name"]
+            user_phone = user["phone_e164"]
             connection.execute(
                 text("UPDATE users SET auth_subject=:sub, email_verified=true WHERE id=:id"),
                 {"sub": auth_sub, "id": user_id},
@@ -194,7 +447,7 @@ def google_sign_in(body: GoogleAuthRequest, request: Request) -> AuthResponse:
         expires_delta=timedelta(hours=request.app.state.settings.session_expire_hours),
     )
     user_profile = UserProfile(
-        id=user_id, name=name, email=email, role=user_role, created_at=created_at
+        id=user_id, name=name, email=email, phone=user_phone, role=user_role, created_at=created_at
     )
     return AuthResponse(access_token=token, user=user_profile)
 
@@ -293,15 +546,18 @@ def standard_login(body: StandardLoginRequest, request: Request) -> AuthResponse
 @compat_router.get("/auth/me", response_model=UserProfile)
 def auth_me(actor: CurrentActor, request: Request) -> UserProfile:
     with request.app.state.engine.connect() as connection:
+        has_phone = _phone_columns_ready(connection)
+        phone_col = "phone_e164" if has_phone else "NULL::text AS phone_e164"
         user = connection.execute(
-            text("SELECT id, display_name, email, COALESCE(role, 'citizen') as user_role, created_at FROM users WHERE id=:id"),
+            text(f"SELECT id, display_name, email, {phone_col}, COALESCE(role, 'citizen') as user_role, created_at FROM users WHERE id=:id"),
             {"id": actor.id},
         ).mappings().one()
 
     return UserProfile(
         id=user["id"],
         name=user["display_name"],
-        email=user["email"] or f"{user['id']}@citizen.local",
+        email=user["email"],
+        phone=user["phone_e164"],
         role=user["user_role"],
         created_at=user["created_at"],
     )

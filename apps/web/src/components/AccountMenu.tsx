@@ -1,8 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { LogOut, ShieldCheck } from "lucide-react";
+import { LogOut, ShieldCheck, Smartphone } from "lucide-react";
 import { useI18n } from "../i18n";
 
-type Person = { name: string; email?: string; role: string };
+type Person = { name: string; email?: string | null; phone?: string | null; role: string };
 
 export function initials(name: string): string {
   const words = name.trim().split(/\s+/).filter(Boolean);
@@ -20,7 +20,15 @@ const ROLE_KEYS: Record<string, string> = {
 };
 
 /** One avatar button that shows who is signed in (and an admin badge); opens a small menu. */
-export function AccountMenu({ user, onSignOut }: { user: Person; onSignOut: () => void }) {
+export function AccountMenu({
+  user,
+  onSignOut,
+  onLinkPhone,
+}: {
+  user: Person;
+  onSignOut: () => void;
+  onLinkPhone?: () => void;
+}) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
@@ -74,8 +82,23 @@ export function AccountMenu({ user, onSignOut }: { user: Person; onSignOut: () =
           <div className="account-who">
             <strong>{user.name}</strong>
             {user.email && <span>{user.email}</span>}
+            {user.phone && <span>{user.phone}</span>}
             <span className={"account-role" + (isAdmin ? " admin" : "")}>{role}</span>
           </div>
+          {onLinkPhone && user.role === "citizen" && !user.phone && (
+            <button
+              type="button"
+              role="menuitem"
+              className="account-item"
+              onClick={() => {
+                setOpen(false);
+                onLinkPhone();
+              }}
+            >
+              <Smartphone size={16} />
+              {t("phone.linkMenu")}
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"

@@ -9,9 +9,18 @@ const OFFLINE_DEMO = (import.meta as any).env?.VITE_OFFLINE_DEMO === "1";
 export interface StoredUser {
   id: string;
   name: string;
-  email: string;
+  email?: string | null;
+  phone?: string | null;
   role: "citizen" | "admin" | "nigam" | "reviewer" | "operator";
   created_at?: string;
+}
+
+export interface AuthOptions {
+  google_client_id: string | null;
+  demo_enabled: boolean;
+  phone_auth_enabled: boolean;
+  supabase_url: string | null;
+  supabase_publishable_key: string | null;
 }
 
 export interface PriorityBreakdown {
@@ -409,6 +418,29 @@ export async function loginWithGoogle(params: { credential: string }): Promise<{
   return data;
 }
 
+export async function loginWithPhone(accessToken: string): Promise<{ access_token: string; user: StoredUser }> {
+  const data = await request("/api/v1/auth/phone", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ access_token: accessToken }),
+  });
+  setSession(data.access_token, data.user);
+  return data;
+}
+
+export async function linkPhoneAccount(accessToken: string): Promise<StoredUser> {
+  const updated = await request("/api/v1/auth/phone/link", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ access_token: accessToken }),
+  });
+  const token = getStoredToken();
+  if (token && updated) {
+    setSession(token, updated);
+  }
+  return updated;
+}
+
 export async function loginWithDemo(accountType: "admin" | "citizen"): Promise<{ access_token: string; user: StoredUser }> {
   const data = await request("/api/v1/auth/demo-login", {
     method: "POST",
@@ -419,11 +451,29 @@ export async function loginWithDemo(accountType: "admin" | "citizen"): Promise<{
   return data;
 }
 
-export async function getAuthOptions(): Promise<{ google_client_id: string | null; demo_enabled: boolean }> {
+export async function getAuthOptions(): Promise<AuthOptions> {
+  const env = (import.meta as any).env || {};
+  const fallbackUrl = (env.VITE_SUPABASE_URL || "").replace(/\/$/, "") || null;
+  const fallbackKey = env.VITE_SUPABASE_PUBLISHABLE_KEY || null;
   try {
-    return await request("/api/v1/auth/options");
+    const res = await request("/api/v1/auth/options");
+    const supabase_url = res?.supabase_url || fallbackUrl;
+    const supabase_publishable_key = res?.supabase_publishable_key || fallbackKey;
+    return {
+      google_client_id: res?.google_client_id ?? null,
+      demo_enabled: Boolean(res?.demo_enabled),
+      phone_auth_enabled: Boolean(res?.phone_auth_enabled ?? (supabase_url && supabase_publishable_key)),
+      supabase_url,
+      supabase_publishable_key,
+    };
   } catch {
-    return { google_client_id: null, demo_enabled: false };
+    return {
+      google_client_id: null,
+      demo_enabled: false,
+      phone_auth_enabled: Boolean(fallbackUrl && fallbackKey),
+      supabase_url: fallbackUrl,
+      supabase_publishable_key: fallbackKey,
+    };
   }
 }
 

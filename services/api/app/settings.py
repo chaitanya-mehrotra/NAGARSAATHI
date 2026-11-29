@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     # "local" keeps photos on disk; "supabase" stores them in a private Supabase Storage bucket.
     storage_backend: Literal["local", "supabase"] = "local"
     supabase_url: str = ""
+    supabase_publishable_key: str = ""
     supabase_service_role_key: SecretStr = SecretStr("")
     supabase_storage_bucket: str = "complaint-photos"
     db_pool_size: int = Field(default=5, ge=1, le=30)

@@ -37,6 +37,7 @@ import { IssueCounts, GroupingControls } from "./components/Grouping";
 import { Splash } from "./components/Splash";
 import { Reports } from "./components/Reports";
 import { AccountMenu } from "./components/AccountMenu";
+import { PhoneOtpFlow } from "./components/PhoneOtpFlow";
 import { cardTitle, relativeDay, shortReference } from "./components/cardText";
 import { AuditLog } from "./components/AuditLog";
 import { ReportHistory } from "./components/History";
@@ -49,6 +50,7 @@ import {
   logout,
   getStoredUser,
   getStoredToken,
+  AuthOptions,
   StoredUser,
   reportPhotoUrl,
   deduplicateKeepOne,
@@ -230,11 +232,15 @@ export function App() {
   const isNigam = user?.role === "nigam" || isAdmin;
   const navItems: [string, any][] = isAdmin ? [...nav, ["Reports", BarChart3], ["Audit Log", ScrollText]] : nav;
   const [authModal, setAuthModal] = useState<boolean>(false);
-  const [authTab, setAuthTab] = useState<"login" | "demo">("login");
+  const [authTab, setAuthTab] = useState<"phone" | "login" | "demo">("phone");
+  const [linkPhoneModal, setLinkPhoneModal] = useState<boolean>(false);
   const [gsiAttempt, setGsiAttempt] = useState(0);
-  const [authOptions, setAuthOptions] = useState<{ google_client_id: string | null; demo_enabled: boolean }>({
+  const [authOptions, setAuthOptions] = useState<AuthOptions>({
     google_client_id: null,
     demo_enabled: false,
+    phone_auth_enabled: false,
+    supabase_url: null,
+    supabase_publishable_key: null,
   });
   useEffect(() => {
     getAuthOptions().then(setAuthOptions);
@@ -409,12 +415,13 @@ export function App() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (deleteModal) setDeleteModal(false);
+      else if (linkPhoneModal) setLinkPhoneModal(false);
       else if (authModal) setAuthModal(false);
       else if (detail) closeDetails();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [deleteModal, authModal, detail]);
+  }, [deleteModal, linkPhoneModal, authModal, detail]);
 
   // Move keyboard focus into the drawer when it opens.
   useEffect(() => {
@@ -862,7 +869,15 @@ export function App() {
             </div>
 
             {user ? (
-              <AccountMenu user={user} onSignOut={handleLogout} />
+              <AccountMenu
+                user={user}
+                onSignOut={handleLogout}
+                onLinkPhone={
+                  user.role === "citizen" && !user.phone && authOptions.phone_auth_enabled
+                    ? () => setLinkPhoneModal(true)
+                    : undefined
+                }
+              />
             ) : (
               <button className="secondary" onClick={() => setAuthModal(true)}>
                 {t("top.signIn")}
@@ -2154,34 +2169,57 @@ export function App() {
             </p>
 
             <div style={{ display: "flex", borderBottom: "1px solid #e2e8f0", marginBottom: "20px" }}>
-              {authOptions.demo_enabled && <button
-                type="button"
-                className="text-button"
-                style={{
-                  flex: 1,
-                  padding: "10px",
-                  borderBottom: authTab === "demo" ? "2px solid #087e72" : "none",
-                  fontWeight: authTab === "demo" ? 700 : 500,
-                  color: authTab === "demo" ? "#087e72" : "#64748b",
-                }}
-                onClick={() => setAuthTab("demo")}
-              >
-                {t("auth.demoTab")}
-              </button>}
               <button
                 type="button"
                 className="text-button"
                 style={{
                   flex: 1,
-                  padding: "10px",
+                  padding: "10px 6px",
+                  borderBottom: authTab === "phone" ? "2px solid #087e72" : "none",
+                  fontWeight: authTab === "phone" ? 700 : 500,
+                  color: authTab === "phone" ? "#087e72" : "#64748b",
+                }}
+                onClick={() => {
+                  setAuthError("");
+                  setAuthTab("phone");
+                }}
+              >
+                {t("phone.tab")}
+              </button>
+              <button
+                type="button"
+                className="text-button"
+                style={{
+                  flex: 1,
+                  padding: "10px 6px",
                   borderBottom: authTab === "login" ? "2px solid #087e72" : "none",
                   fontWeight: authTab === "login" ? 700 : 500,
                   color: authTab === "login" ? "#087e72" : "#64748b",
                 }}
-                onClick={() => setAuthTab("login")}
+                onClick={() => {
+                  setAuthError("");
+                  setAuthTab("login");
+                }}
               >
                 {t("auth.googleTab")}
               </button>
+              {authOptions.demo_enabled && <button
+                type="button"
+                className="text-button"
+                style={{
+                  flex: 1,
+                  padding: "10px 6px",
+                  borderBottom: authTab === "demo" ? "2px solid #087e72" : "none",
+                  fontWeight: authTab === "demo" ? 700 : 500,
+                  color: authTab === "demo" ? "#087e72" : "#64748b",
+                }}
+                onClick={() => {
+                  setAuthError("");
+                  setAuthTab("demo");
+                }}
+              >
+                {t("auth.demoTab")}
+              </button>}
             </div>
 
             {authError && (
@@ -2190,7 +2228,19 @@ export function App() {
               </div>
             )}
 
-            {authTab === "demo" && authOptions.demo_enabled ? (
+            {authTab === "phone" ? (
+              <PhoneOtpFlow
+                mode="login"
+                supabaseUrl={authOptions.supabase_url}
+                supabasePublishableKey={authOptions.supabase_publishable_key}
+                onLoginSuccess={(res) => {
+                  setUser(res.user);
+                  setAuthModal(false);
+                  notify(t("toast.signedInAs", { name: res.user.name }));
+                  reload();
+                }}
+              />
+            ) : authTab === "demo" && authOptions.demo_enabled ? (
               <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
                 <p style={{ fontSize: "12px", color: "var(--muted)", margin: 0 }}>
                   {t("auth.demoIntro")}
@@ -2250,6 +2300,44 @@ export function App() {
                 )}
               </div>
             )}
+          </section>
+        </div>
+      )}
+
+      {/* LINK PHONE MODAL (for signed-in Google citizens) */}
+      {linkPhoneModal && user && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => e.target === e.currentTarget && setLinkPhoneModal(false)}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="link-phone-title"
+            className="details-drawer"
+            style={{ maxWidth: "440px" }}
+          >
+            <button
+              className="close icon-button"
+              onClick={() => setLinkPhoneModal(false)}
+              aria-label={t("drawer.close")}
+            >
+              <X />
+            </button>
+
+            <div className="drawer-kicker">{t("auth.kicker")}</div>
+            <h2 id="link-phone-title">{t("phone.linkTitle")}</h2>
+
+            <PhoneOtpFlow
+              mode="link"
+              supabaseUrl={authOptions.supabase_url}
+              supabasePublishableKey={authOptions.supabase_publishable_key}
+              onLinkSuccess={(updatedUser) => {
+                setUser(updatedUser);
+                setLinkPhoneModal(false);
+                notify(t("phone.linkedToast", { phone: updatedUser.phone || "" }));
+              }}
+            />
           </section>
         </div>
       )}

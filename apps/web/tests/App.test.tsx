@@ -129,10 +129,11 @@ describe("sign-in dialog", () => {
 
   it("hides demo accounts and says so when Google is not configured", async () => {
     stubApi({
-      "/api/v1/auth/options": { google_client_id: null, demo_enabled: false },
+      "/api/v1/auth/options": { google_client_id: null, demo_enabled: false, phone_auth_enabled: false },
       "/api/v1/complaints": { items: [], total: 0 },
     });
     await openDialog();
+    fireEvent.click(await screen.findByRole("button", { name: "Google Sign In" }));
     expect(await screen.findByText(/Google sign-in is not configured/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Demo Accounts" })).not.toBeInTheDocument();
   });
