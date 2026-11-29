@@ -1,5 +1,6 @@
 """Complaints, public citizen feeds, soft deletion, and duplicate grouping routes."""
 
+import json
 from datetime import date, datetime
 from typing import Annotated, Any
 from uuid import UUID
@@ -15,6 +16,7 @@ from app.domain.report_status import (
     REPORT_REVIEW_STATUSES,
     REPORT_WITH_ISSUE_SQL,
 )
+from app.domain.issues import event as issue_event
 from app.intake import report_detail
 from app.intake_schemas import Actor
 from app.routes.auth_routes import CurrentActor
@@ -30,6 +32,25 @@ def _parse_day(value: str, field: str) -> date | None:
         return date.fromisoformat(value.strip())
     except ValueError:
         raise HTTPException(422, f"{field} must be a date like 2026-10-29") from None
+
+
+def status_hint(state: str, reason: str | None) -> str | None:
+    """A coarse, citizen-safe code for why a report is not yet accepted (never the raw reason)."""
+    if state == "out_of_scope":
+        return "outside_pilot"
+    if state not in {"awaiting_review", "submitted", "processing", "processing_failed", "rejected"}:
+        return None
+    if state == "rejected":
+        return "photo_rejected"
+    if state == "processing_failed" or reason == "provider_error":
+        return "check_failed"
+    if reason in {"claimed_category_conflict_or_manual_category"}:
+        return "category_conflict"
+    if reason in {"photo_needs_review", "human_review_required"}:
+        return "photo_unclear"
+    if reason == "location_quality_requires_review":
+        return "location_unclear"
+    return "waiting"
 
 
 class SoftDeleteRequest(BaseModel):
@@ -244,6 +265,9 @@ def list_complaints(
                 r.received_at as created_at,
                 r.is_suspicious,
                 r.suspicious_reason,
+                r.state AS report_state,
+                r.review_reason AS raw_review_reason,
+                (SELECT a.display_name FROM areas a WHERE a.id = r.area_id) AS area_name,
                 m.id as media_id,
                 u.display_name as citizen_name,
                 COALESCE(ps.score, 
@@ -303,6 +327,7 @@ def list_complaints(
             item["id"] = str(item["id"])
             item["is_suspicious"] = bool(item.get("is_suspicious", False))
             item["suspicious_reason"] = item.get("suspicious_reason")
+            item["status_hint"] = status_hint(item.pop("report_state"), item.pop("raw_review_reason"))
             item["photo_url"] = f"/api/v1/media/{item['media_id']}/content" if item.get("media_id") else None
             score = float(item.get("priority_score") or 50.0)
             item["priority_score"] = score
@@ -351,21 +376,33 @@ def update_complaint_review(
     if not (actor.has_role(Role.ADMIN) or actor.has_role(Role.NIGAM) or actor.has_role(Role.REVIEWER)):
         raise HTTPException(403, "Reviewer or administrator permission required")
 
+    previous_state: str | None = None
     with request.app.state.engine.begin() as connection:
         if body.status:
             current = connection.execute(
-                text(f"SELECT r.state, irl.issue_id FROM {REPORT_WITH_ISSUE_SQL} WHERE r.id = :id AND r.deleted_at IS NULL"),
+                text(f"SELECT r.state, irl.issue_id, i.status AS issue_status FROM {REPORT_WITH_ISSUE_SQL} WHERE r.id = :id AND r.deleted_at IS NULL"),
                 {"id": report_id},
             ).mappings().first()
             if current is None:
                 raise HTTPException(404, "Report not found")
             accepted = current["state"] == "admitted" and current["issue_id"] is not None
+            previous_state = current["issue_status"] if accepted else current["state"]
             if accepted and body.status in ISSUE_REVIEW_STATUSES:
                 connection.execute(
                     text(
                         "UPDATE issues SET status=:status, row_version=row_version+1, updated_at=NOW() WHERE id=:id"
                     ),
                     {"status": body.status, "id": current["issue_id"]},
+                )
+                issue_event(
+                    connection,
+                    current["issue_id"],
+                    "status_changed",
+                    actor.id,
+                    body.priority_reason or "Review updated via console",
+                    {"report_id": str(report_id)},
+                    from_state=current["issue_status"],
+                    to_state=body.status,
                 )
             elif not accepted and body.status in REPORT_REVIEW_STATUSES:
                 connection.execute(
@@ -388,7 +425,13 @@ def update_complaint_review(
                 "id": report_id,
                 "actor": actor.id,
                 "reason": body.priority_reason or "Review updated via console",
-                "details": f'{{"status": "{body.status}", "priority": "{body.priority}"}}',
+                "details": json.dumps(
+                    {
+                        "status": body.status,
+                        "priority": body.priority,
+                        "previous_state": previous_state,
+                    }
+                ),
             },
         )
     return get_complaint_detail(report_id, request, actor)
@@ -460,7 +503,7 @@ def deduplicate_keep_one(
                     JOIN reports r2 ON r1.claimed_category = r2.claimed_category
                       AND r2.id != r1.id
                       AND r2.deleted_at IS NULL
-                      AND ST_DWithin(r1.geom, r2.geom, 50)
+                      AND ST_DWithin(r1.confirmed_point, r2.confirmed_point, 50)
                     WHERE r1.id = :report_id
                 """),
                 {"report_id": report_id},
@@ -493,7 +536,9 @@ def deduplicate_keep_one(
                     "id": dup_id,
                     "actor": actor.id,
                     "reason": reason_text,
-                    "details": f'{{"primary_report_id": "{report_id}", "issue_id": "{issue_id}"}}',
+                    "details": json.dumps(
+                        {"primary_report_id": str(report_id), "issue_id": str(issue_id) if issue_id else None}
+                    ),
                 },
             )
             deleted_count += 1
