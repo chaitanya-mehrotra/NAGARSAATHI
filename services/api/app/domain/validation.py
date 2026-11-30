@@ -5,11 +5,13 @@ import yaml
 from fastapi import HTTPException
 from sqlalchemy import Connection, text
 
-from app.schemas import ValidationResult
+from app.schemas import AI_CREDENTIALS_REASON, ValidationResult
 from app.settings import PROJECT_ROOT
 
 
 def mapped_category(results: list[ValidationResult], claimed: str) -> tuple[str | None, str]:
+    if any(result.photo_origin in {"ai_generated", "ai_edited"} for result in results):
+        return None, AI_CREDENTIALS_REASON
     mapping = yaml.safe_load((PROJECT_ROOT / "config/label-mapping.yaml").read_text())["providers"]
     if not results or any(result.decision == "needs_review" for result in results):
         return None, "photo_needs_review"
@@ -74,6 +76,7 @@ def store_result(connection: Connection, result: ValidationResult) -> bool:
             or existing["provider_version"] != result.provider_version
             or existing["reviewer_id"] != result.reviewer_id
             or existing["reason"] != result.reason
+            or existing["photo_origin"] != result.photo_origin
             or existing["labels"] != [item.model_dump() for item in result.labels]
         ):
             raise HTTPException(409, "Validation request ID already has a different result")
@@ -83,9 +86,10 @@ def store_result(connection: Connection, result: ValidationResult) -> bool:
     connection.execute(
         text("""
         INSERT INTO validation_results (report_id,media_id,report_revision,media_sha256,
-            provider,provider_version,decision,labels,confidence,reviewer_id,request_id,completed_at,reason)
+            provider,provider_version,decision,labels,confidence,reviewer_id,request_id,completed_at,
+            reason,photo_origin)
         VALUES (:report,:media,:revision,:hash,:provider,:version,:decision,CAST(:labels AS jsonb),
-                NULL,:reviewer,:request,:completed,:reason)
+                NULL,:reviewer,:request,:completed,:reason,:photo_origin)
     """),
         {
             "report": result.report_id,
@@ -100,6 +104,7 @@ def store_result(connection: Connection, result: ValidationResult) -> bool:
             "request": result.request_id,
             "completed": result.completed_at,
             "reason": result.reason,
+            "photo_origin": result.photo_origin,
         },
     )
     return True

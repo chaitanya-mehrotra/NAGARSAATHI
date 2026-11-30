@@ -3,6 +3,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from app.adapters.validation import FixtureValidator, HumanReviewValidator
+from app.adapters.yolo import YoloValidator
 from app.domain.validation import store_result
 from app.jobs import claim, fail_job, finish, process_once
 from app.main import create_app
@@ -56,6 +57,36 @@ def fixture_adapter(engine, settings, media_id, decision="accepted", labels=None
 
 def report_response(client, report_id):
     return client.get(f"/api/v1/reports/{report_id}", headers=auth()).json()
+
+
+def test_ai_credentials_hold_report_and_skip_yolo_for_that_photo(validation_api, monkeypatch):
+    client, engine, settings = validation_api
+    signed_content = photo_bytes((13, 8))
+    signed = upload(client, content=signed_content)
+    unsigned = upload(client)
+    report = submit(client, {**body(unsigned), "media_ids": [unsigned, signed]}).json()
+    validator = YoloValidator(settings, engine)
+
+    def check_origin(content, mime):
+        assert mime == "image/png"
+        return "ai_generated" if content == signed_content else "unverified"
+
+    def detect(content):
+        assert content != signed_content
+        return [{"label": "pothole", "confidence": 0.9}]
+
+    monkeypatch.setattr("app.adapters.yolo.check_photo_origin", check_origin)
+    monkeypatch.setattr(validator, "detect", detect)
+    assert process_once(engine, validator)
+    current = report_response(client, report["id"])
+    assert current["validation_status"] == "needs_review"
+    assert current["review_reason"] == "ai_content_credentials"
+    assert current["is_suspicious"]
+    assert current["issue_id"] is None
+    assert {item["id"]: item["photo_origin"] for item in current["media"]} == {
+        signed: "ai_generated",
+        unsigned: "unverified",
+    }
 
 
 @pytest.mark.parametrize(

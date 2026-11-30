@@ -11,7 +11,7 @@ from app.adapters.interfaces import PhotoValidator
 from app.adapters.validation import FixtureValidator, HumanDecisionRequired
 from app.domain.geography import IssuePoint, assign_area
 from app.domain.validation import mapped_category, store_result
-from app.schemas import ValidationRequest, ValidationResult
+from app.schemas import AI_CREDENTIALS_REASON, ValidationRequest, ValidationResult
 
 
 def enqueue(
@@ -146,7 +146,10 @@ def process_once(
             category, reason = mapped_category(results, current["claimed_category"])
             is_suspicious = False
             suspicious_reason = None
-            if results and any(r.labels for r in results):
+            if reason == AI_CREDENTIALS_REASON:
+                is_suspicious = True
+                suspicious_reason = "Trusted Content Credentials record AI use. Staff review needed."
+            elif results and any(r.labels for r in results):
                 detected_labels = [label.label for r in results for label in r.labels]
                 if reason == "claimed_category_conflict_or_manual_category" or (category is None and reason not in {"human_review_required", "photo_needs_review"}):
                     is_suspicious = True

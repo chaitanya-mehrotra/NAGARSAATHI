@@ -32,7 +32,48 @@
       "post": {
         "summary": "Upload",
         "operationId": "upload_api_v1_uploads_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": ["report", "repair"],
+              "type": "string",
+              "default": "report",
+              "title": "Purpose"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadReceipt"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "AI-generated photo or invalid input",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
         "requestBody": {
+          "required": true,
           "content": {
             "image/jpeg": {
               "schema": {
@@ -46,26 +87,8 @@
                 "format": "binary"
               }
             }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UploadReceipt"
-                }
-              }
-            }
           }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ]
+        }
       }
     },
     "/api/v1/uploads/{media_id}/complete": {
@@ -158,11 +181,11 @@
             }
           },
           "422": {
-            "description": "Validation Error",
+            "description": "AI-generated photo or invalid input",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -2441,6 +2464,18 @@
           "content_url": {
             "type": "string",
             "title": "Content Url"
+          },
+          "photo_origin": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": ["ai_generated", "ai_edited", "unverified"]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Photo Origin"
           }
         },
         "additionalProperties": false,
@@ -3689,6 +3724,18 @@
             ],
             "default": null,
             "title": "Reason"
+          },
+          "photo_origin": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": ["ai_generated", "ai_edited", "unverified"]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Photo Origin"
           }
         },
         "required": [

@@ -253,6 +253,12 @@ export function getApiBaseUrl(): string {
   return ""; // Same-origin relative path by default
 }
 
+export class RequestError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string) {
+    super(message);
+  }
+}
+
 export async function request(path: string, options: RequestInit = {}): Promise<any> {
   const token = getStoredToken();
   const headers = new Headers(options.headers || {});
@@ -280,13 +286,18 @@ export async function request(path: string, options: RequestInit = {}): Promise<
 
     if (!response.ok) {
       const message = data?.detail || data?.error?.message || data?.message || `Request failed with status ${response.status}`;
-      throw new Error(message);
+      throw new RequestError(message, response.status, data?.code);
     }
 
     return data;
   } catch (err: any) {
     // Sample data is opt-in (VITE_OFFLINE_DEMO=1) so real backend failures are never hidden.
-    if (!OFFLINE_DEMO) throw err;
+    if (
+      !OFFLINE_DEMO ||
+      options.signal?.aborted ||
+      (options.method === "POST" &&
+        (path.startsWith("/api/v1/uploads") || path === "/api/v1/reports"))
+    ) throw err;
     if (path.includes("/api/v1/complaints") || path.includes("/complaints")) {
       if (options.method === "PATCH" && path.includes("/complaints/")) {
         const id = path.split("/").pop();
@@ -349,36 +360,6 @@ export async function request(path: string, options: RequestInit = {}): Promise<
         awaiting_review: localDemoComplaints.filter((c) => c.status === "awaiting_review").length,
         rejected: localDemoComplaints.filter((c) => c.status === "rejected").length,
       };
-    }
-
-    if (path.includes("/api/v1/uploads") && options.method === "POST") {
-      return { id: "upload-" + crypto.randomUUID() };
-    }
-
-    if (path.includes("/api/v1/reports") && options.method === "POST") {
-      const body = options.body ? JSON.parse(options.body as string) : {};
-      const newReport: any = {
-        id: crypto.randomUUID(),
-        public_reference: `NS-BLR-${Math.floor(100 + Math.random() * 900)}`,
-        issue_type: body.claimed_category || "pothole",
-        claimed_category: body.claimed_category || "pothole",
-        description: body.description || "",
-        seriousness: body.seriousness || "standard",
-        status: "open",
-        priority: "normal",
-        latitude: body.location?.latitude || 12.93,
-        longitude: body.location?.longitude || 77.63,
-        landmark: body.address_text || "",
-        is_suspicious: Boolean(body.is_suspicious),
-        suspicious_reason: body.suspicious_reason || "",
-        duplicate_count: 0,
-        created_at: new Date().toISOString(),
-        photo_url: body.media_ids?.[0] ? `/api/v1/media/${body.media_ids[0]}` : "",
-        priority_score: null,
-        priority_band: null,
-      };
-      localDemoComplaints.unshift(newReport);
-      return newReport;
     }
 
     if (path.includes("/deduplicate-keep-one") && options.method === "POST") {

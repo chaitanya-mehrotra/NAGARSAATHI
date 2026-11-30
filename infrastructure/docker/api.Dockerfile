@@ -22,6 +22,7 @@ RUN python -m pip install --upgrade pip && \
 
 COPY config/ ./config/
 COPY fixtures/ ./fixtures/
+COPY models/photo-origin-frontier.onnx models/photo-origin-frontier.LICENSE ./models/
 COPY services/ ./services/
 COPY scripts/ ./scripts/
 

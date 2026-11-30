@@ -93,10 +93,26 @@ npm run typecheck && npm test
 
 ## Trying the photo check
 
+The form checks the original photo as soon as a citizen uploads it. The API checks signed Content
+Credentials and runs a CPU-based [image classifier](https://huggingface.co/Thermostatic/community-forensics-frontier-detector-2026-08)
+to screen the pixels for AI generation. A trusted AI-generation declaration or a classifier score
+of 0.98 or higher blocks the report and asks for a replacement. The classifier score is a
+screening signal. Very small and heavily compressed images can evade it, and authentic images
+can be flagged in error. Both checks run locally without an API key.
+
+After submission the worker checks the complaint category with YOLO or sends a photo
+with trusted AI-editing credentials to staff review.
+The packaged trust anchors come from the [official C2PA list](https://github.com/c2pa-org/conformance-public/tree/main/trust-list)
+and include the Adobe legacy root for older Firefly images.
+
+For an existing local install, run `uv pip install --python .venv/Scripts/python.exe -e .` and
+apply `alembic upgrade head` before restarting the API and worker.
+
 1. Sign in (Google, or Demo Citizen in demo mode) at http://localhost:5173.
 2. Report an issue with a **pin inside the pilot area** (longitude 77.60–77.69, latitude 12.90–12.96,
    for example Silk Board or HSR Layout). Pins outside it are marked "out of scope".
-3. Choose a category that matches the photo (pothole or waterlogging) and submit.
+3. Upload the photo, wait for the photo check, and submit a report using the matching category
+   (pothole or waterlogging).
 4. Within about 20 seconds the worker validates the photo. A photo that does not match the chosen
    category, or in which the detector finds nothing, is flagged "Suspicious" and held for human
    review. It is never rejected automatically.

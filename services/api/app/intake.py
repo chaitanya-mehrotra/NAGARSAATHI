@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -7,11 +8,34 @@ from uuid import UUID, uuid4
 from fastapi import HTTPException
 from sqlalchemy import Connection, text
 
+from app.adapters.content_credentials import check_photo_origin
+from app.adapters.photo_classifier import looks_ai_generated
 from app.adapters.storage import MediaStore
 from app.domain.geography import IssuePoint, assign_area
 from app.intake_schemas import Actor, MediaSummary, ReportDetail, ReportSubmission, UploadReceipt
 from app.jobs import enqueue
 from app.settings import Settings
+
+logger = logging.getLogger(__name__)
+
+
+class AIGeneratedPhotoError(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(
+            422, "This photo appears to be AI-generated. Upload an original photo of the issue."
+        )
+
+
+def require_report_photo(content: bytes, mime: str) -> None:
+    if check_photo_origin(content, mime) == "ai_generated":
+        raise AIGeneratedPhotoError()
+    try:
+        flagged = looks_ai_generated(content)
+    except Exception as error:
+        logger.exception("Could not run the report photo classifier")
+        raise HTTPException(503, "The photo check is unavailable. Try uploading again.") from error
+    if flagged:
+        raise AIGeneratedPhotoError()
 
 
 def upload_receipt(row: Any) -> UploadReceipt:
@@ -58,8 +82,12 @@ def report_detail(connection: Connection, report_id: UUID, actor: Actor) -> Repo
     media = (
         connection.execute(
             text("""
-        SELECT id,width,height,byte_size,original_sha256 AS sha256 FROM media
-        WHERE report_id=:id ORDER BY created_at,id
+        SELECT m.id,m.width,m.height,m.byte_size,m.original_sha256 AS sha256,
+          (SELECT v.photo_origin FROM validation_results v
+           WHERE v.report_id=m.report_id AND v.media_id=m.id
+             AND v.media_sha256=m.original_sha256 AND v.photo_origin IS NOT NULL
+           ORDER BY v.report_revision DESC,v.completed_at DESC,v.id DESC LIMIT 1) AS photo_origin
+        FROM media m WHERE m.report_id=:id ORDER BY m.created_at,m.id
     """),
             {"id": report_id},
         )
@@ -174,7 +202,8 @@ def submit_report(
             raise HTTPException(409, "Complete the upload before submitting")
         if row["expires_at"] <= datetime.now(UTC):
             raise HTTPException(410, "Upload expired; upload the photo again")
-        verify_stored_media(storage, row)
+        original = verify_stored_media(storage, row)
+        require_report_photo(original, row["mime"])
     if sum(row["byte_size"] for row in media) > settings.report_max_bytes:
         raise HTTPException(413, "Combined photos exceed the report byte limit")
     pilots = (

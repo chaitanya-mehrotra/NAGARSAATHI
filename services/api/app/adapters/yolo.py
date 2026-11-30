@@ -17,8 +17,9 @@ from typing import Any
 from PIL import Image, ImageOps
 from sqlalchemy import Engine, text
 
+from app.adapters.content_credentials import check_photo_origin
 from app.adapters.storage import build_media_storage
-from app.schemas import AcceptedLabel, ValidationRequest, ValidationResult
+from app.schemas import AI_CREDENTIALS_REASON, AcceptedLabel, ValidationRequest, ValidationResult
 from app.settings import PROJECT_ROOT, Settings
 
 
@@ -85,12 +86,12 @@ class YoloValidator:
                     found.append({"label": label, "confidence": float(score)})
         return found
 
-    def _lookup(self, request: ValidationRequest) -> tuple[str, str]:
+    def _lookup(self, request: ValidationRequest) -> tuple[str, str, str]:
         with self.engine.connect() as connection:
             row = (
                 connection.execute(
                     text("""
-                SELECT m.storage_key, r.claimed_category FROM media m
+                SELECT m.storage_key, m.mime, r.claimed_category FROM media m
                 JOIN reports r ON r.id=m.report_id
                 WHERE m.id=:media AND r.id=:report AND m.original_sha256=:sha
             """),
@@ -105,22 +106,30 @@ class YoloValidator:
             )
         if row is None:
             raise RuntimeError("Media is not bound to this report and hash")
-        return row["storage_key"], row["claimed_category"]
+        return row["storage_key"], row["mime"], row["claimed_category"]
 
     def _validate(self, request: ValidationRequest) -> ValidationResult:
-        key, claimed = self._lookup(request)
+        key, mime, claimed = self._lookup(request)
         content = self.media.read(key)
         if hashlib.sha256(content).hexdigest() != request.media_sha256:
             raise RuntimeError("Stored photo does not match its recorded hash")
-        best: dict[str, float] = {}
-        for item in self.detect(content):
-            best[item["label"]] = max(best.get(item["label"], 0.0), item["confidence"])
+        photo_origin = check_photo_origin(content, mime)
         base = {
             **request.model_dump(),
             "provider": "model",
             "provider_version": self.metadata["model_version"],
             "completed_at": datetime.now(UTC),
+            "photo_origin": photo_origin,
         }
+        if photo_origin in {"ai_generated", "ai_edited"}:
+            return ValidationResult(
+                **base, decision="needs_review", reason=AI_CREDENTIALS_REASON
+            )
+
+        best: dict[str, float] = {}
+        for item in self.detect(content):
+            best[item["label"]] = max(best.get(item["label"], 0.0), item["confidence"])
+        base["completed_at"] = datetime.now(UTC)
         if not best:
             return ValidationResult(
                 **base,

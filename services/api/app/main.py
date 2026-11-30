@@ -16,10 +16,13 @@ from app.adapters.storage import build_media_storage
 from app.auth import MultiTokenVerifier, TokenVerifier
 from app.database import create_database_engine
 from app.health import check_database, check_media_backend
+from app.intake import AIGeneratedPhotoError
 from app.routes.analytics_routes import router as analytics_router
 from app.routes.audit_routes import router as audit_router
-from app.routes.auth_routes import compat_router as auth_compat_router, router as auth_router
-from app.routes.complaints_routes import compat_router as complaints_compat_router, router as complaints_router
+from app.routes.auth_routes import compat_router as auth_compat_router
+from app.routes.auth_routes import router as auth_router
+from app.routes.complaints_routes import compat_router as complaints_compat_router
+from app.routes.complaints_routes import router as complaints_router
 from app.routes.intake import router
 from app.routes.issues import router as issues_router
 from app.routes.priority import router as priority_router
@@ -102,8 +105,11 @@ def create_app(
 
     @application.exception_handler(HTTPException)
     async def http_error(request: Request, error: HTTPException) -> JSONResponse:
+        code = "not_found" if error.status_code == 404 else "http_error"
+        if isinstance(error, AIGeneratedPhotoError):
+            code = "ai_generated_photo"
         body = ErrorResponse(
-            code="not_found" if error.status_code == 404 else "http_error",
+            code=code,
             message=str(error.detail),
             request_id=request.state.request_id,
         )

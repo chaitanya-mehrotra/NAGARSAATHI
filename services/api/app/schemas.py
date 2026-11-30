@@ -29,6 +29,10 @@ class AcceptedLabel(Contract):
     confidence: float | None = Field(default=None, ge=0, le=1)
 
 
+PhotoOrigin = Literal["ai_generated", "ai_edited", "unverified"]
+AI_CREDENTIALS_REASON = "ai_content_credentials"
+
+
 class ValidationResult(ValidationRequest):
     schema_version: Literal["1"] = "1"
     provider: Literal["fixture", "human_review", "model"]
@@ -38,6 +42,7 @@ class ValidationResult(ValidationRequest):
     reviewer_id: UUID | None = None
     completed_at: AwareDatetime
     reason: str | None = None
+    photo_origin: PhotoOrigin | None = None
 
     @model_validator(mode="after")
     def check_decision_evidence(self) -> Self:

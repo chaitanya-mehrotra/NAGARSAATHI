@@ -8,6 +8,7 @@ import {
   type ReportDetail,
 } from "../api/client";
 import { SignIn, useSession } from "../session";
+import { PhotoOriginNote } from "../components/PhotoOriginNote";
 import { PrivatePhoto } from "./citizen";
 
 export function ReviewInbox() {
@@ -189,11 +190,10 @@ function DecisionForm({
       <p>{report.review_reason || "No validation decision yet"}</p>
       <div className="photo-grid">
         {report.media.map((media, index) => (
-          <PrivatePhoto
-            key={media.id}
-            url={media.content_url}
-            alt={`Review evidence ${index + 1}`}
-          />
+          <div key={media.id}>
+            <PrivatePhoto url={media.content_url} alt={`Review evidence ${index + 1}`} />
+            <PhotoOriginNote origin={media.photo_origin} />
+          </div>
         ))}
       </div>
       <form

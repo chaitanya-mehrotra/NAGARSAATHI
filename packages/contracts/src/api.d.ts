@@ -865,6 +865,8 @@ export interface components {
             sha256: string;
             /** Content Url */
             content_url: string;
+            /** Photo Origin */
+            photo_origin?: ("ai_generated" | "ai_edited" | "unverified") | null;
         };
         /** MergeDecision */
         MergeDecision: {
@@ -1379,6 +1381,8 @@ export interface components {
              * @default null
              */
             reason: string | null;
+            /** Photo Origin */
+            photo_origin?: ("ai_generated" | "ai_edited" | "unverified") | null;
         };
         /**
          * IssueState
@@ -1416,7 +1420,9 @@ export interface operations {
     };
     upload_api_v1_uploads_post: {
         parameters: {
-            query?: never;
+            query?: {
+                purpose?: "report" | "repair";
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1435,6 +1441,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UploadReceipt"];
+                };
+            };
+            /** @description AI-generated photo or invalid input */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -1494,13 +1509,13 @@ export interface operations {
                     "application/json": components["schemas"]["ReportDetail"];
                 };
             };
-            /** @description Validation Error */
+            /** @description AI-generated photo or invalid input */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
