@@ -54,6 +54,9 @@ import {
   StoredUser,
   reportPhotoUrl,
   deduplicateKeepOne,
+  refreshMe,
+  getMyReputation,
+  ReputationSummary,
   YoloAnalysisResult,
   PriorityBreakdown,
 } from "./services";
@@ -242,6 +245,10 @@ export function App() {
   const [authModal, setAuthModal] = useState<boolean>(false);
   const [authTab, setAuthTab] = useState<"phone" | "login" | "demo">("phone");
   const [linkPhoneModal, setLinkPhoneModal] = useState<boolean>(false);
+  const [reputationModal, setReputationModal] = useState<boolean>(false);
+  const [reputationData, setReputationData] = useState<ReputationSummary | null>(null);
+  const [reputationLoading, setReputationLoading] = useState<boolean>(false);
+  const [reputationError, setReputationError] = useState<string>("");
   const [gsiAttempt, setGsiAttempt] = useState(0);
   const [authOptions, setAuthOptions] = useState<AuthOptions>({
     google_client_id: null,
@@ -304,16 +311,40 @@ export function App() {
     setTimeout(() => setToast(""), 4000);
   }
 
-  // Load session on startup
+  // Load session on startup and sync latest citizen reputation
   useEffect(() => {
     identity().then((sess) => {
       if (sess?.user) {
         setUser(sess.user);
+        refreshMe().then((freshUser) => {
+          if (freshUser) setUser(freshUser);
+        });
       } else {
         setUser(null);
       }
     });
   }, []);
+
+  const openReputationModal = () => {
+    setReputationModal(true);
+    setReputationLoading(true);
+    setReputationError("");
+    getMyReputation()
+      .then((data) => {
+        setReputationData(data);
+        setUser((prev) =>
+          prev
+            ? {
+                ...prev,
+                reputation_points: data.reputation_points,
+                reputation_tier: data.reputation_tier,
+              }
+            : prev
+        );
+      })
+      .catch(() => setReputationError(t("reputation.error")))
+      .finally(() => setReputationLoading(false));
+  };
 
   // Update preview URL when photo changes
   useEffect(() => {
@@ -445,13 +476,14 @@ export function App() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (deleteModal) setDeleteModal(false);
+      else if (reputationModal) setReputationModal(false);
       else if (linkPhoneModal) setLinkPhoneModal(false);
       else if (authModal) setAuthModal(false);
       else if (detail) closeDetails();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [deleteModal, linkPhoneModal, authModal, detail]);
+  }, [deleteModal, reputationModal, linkPhoneModal, authModal, detail]);
 
   // Move keyboard focus into the drawer when it opens.
   useEffect(() => {
@@ -951,6 +983,7 @@ export function App() {
               <AccountMenu
                 user={user}
                 onSignOut={handleLogout}
+                onOpenReputation={user.role === "citizen" ? openReputationModal : undefined}
                 onLinkPhone={
                   user.role === "citizen" && !user.phone && authOptions.phone_auth_enabled
                     ? () => setLinkPhoneModal(true)
@@ -2008,10 +2041,18 @@ export function App() {
                 <i />
                 {statusName(detail.status || "open")}
               </span>
+              {detail.reporter_reputation != null && (
+                <span className={`reputation-chip ${detail.reporter_reputation_tier || "good"}`}>
+                  {t("reputation.reporterTrust", {
+                    points: detail.reporter_reputation,
+                    tier: t(`reputation.tier.${detail.reporter_reputation_tier || "good"}` as any),
+                  })}
+                </span>
+              )}
             </div>
 
             <p className="review-description">{detail.description}</p>
-            {user?.role === "citizen" && (detail.can_upvote || detail.upvote_count > 0) && (
+            {(detail.can_upvote || (detail.upvote_count ?? 0) > 0) && (
               <div className="button-row">
                 {detail.can_upvote && (
                   <button type="button" className="secondary" disabled={voting} aria-pressed={!!detail.upvoted}
@@ -2055,10 +2096,10 @@ export function App() {
               const factorLabels: Record<string, string> = {
                 S: "Severity",
                 A: "Age vs. target",
-                R: "Independent reporters",
+                R: t("reputation.supportFactor"),
                 L: "Location exposure",
                 U: "Urgency",
-                citizen_upvotes: t("vote.priority"),
+                reporter_reputation: t("reputation.priorityFactor"),
               };
               return (
                 <section className="drawer-panel">
@@ -2074,11 +2115,17 @@ export function App() {
                     <ul className="reason-list">
                       {Object.entries(pb.contributions).map(([key, pts]) => (
                         <li key={key}>
-                          {factorLabels[key] || key}: {pts.toFixed(1)} pts (factor {(pb.factors[key] ?? 0).toFixed(2)})
+                          {factorLabels[key] || key}:{" "}
+                          {pts.toFixed(1)} pts (factor {(pb.factors[key] ?? 0).toFixed(2)})
                         </li>
                       ))}
                       {pb.zone_traffic_weight && pb.zone_traffic_weight > 1.0 && (
                         <li>Traffic-heavy zone multiplier: {pb.zone_traffic_weight.toFixed(2)}x</li>
+                      )}
+                      {pb.reputation_multiplier != null && pb.reputation_multiplier < 1.0 && (
+                        <li>
+                          {t("reputation.priorityFactor")}: {pb.reputation_multiplier.toFixed(2)}x
+                        </li>
                       )}
                       {pb.eligible_reporters != null && (
                         <li>
@@ -2088,6 +2135,14 @@ export function App() {
                       )}
                       {pb.citizen_upvotes != null && (
                         <li>{t("vote.priorityCount", { count: pb.citizen_upvotes })}</li>
+                      )}
+                      {pb.total_supporters != null && (
+                        <li>{t("reputation.supportersCount", { count: pb.total_supporters })}</li>
+                      )}
+                      {pb.reporter_reputation != null && (
+                        <li>
+                          {t("reputation.priorityFactor")}: {Math.round(pb.reporter_reputation)} / 100
+                        </li>
                       )}
                       {pb.flags.map((flag) => (
                         <li key={flag}>{flag.replaceAll("_", " ")}</li>
@@ -2420,6 +2475,84 @@ export function App() {
                 )}
               </div>
             )}
+          </section>
+        </div>
+      )}
+
+      {/* CITIZEN REPUTATION MODAL */}
+      {reputationModal && user && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(e) => e.target === e.currentTarget && setReputationModal(false)}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reputation-title"
+            className="details-drawer"
+            style={{ maxWidth: "520px" }}
+          >
+            <button
+              className="close icon-button"
+              onClick={() => setReputationModal(false)}
+              aria-label={t("drawer.close")}
+            >
+              <X />
+            </button>
+
+            <div className="drawer-kicker">{t("reputation.title")}</div>
+            <h2 id="reputation-title">{t("reputation.history")}</h2>
+            <p className="muted" style={{ marginTop: 4, fontSize: "13px" }}>
+              {t("reputation.explainer")}
+            </p>
+
+            {reputationLoading ? (
+              <p className="muted">{t("reputation.loading")}</p>
+            ) : reputationError ? (
+              <div className="error-box">{reputationError}</div>
+            ) : reputationData ? (
+              <>
+                <div className="reputation-summary">
+                  <div>
+                    <strong style={{ fontSize: "1.1rem" }}>
+                      {t("reputation.points", { points: reputationData.reputation_points })}
+                    </strong>
+                    <div className="muted" style={{ fontSize: "13px" }}>
+                      {t("reputation.priorityEffect", {
+                        mult: reputationData.priority_multiplier.toFixed(2),
+                      })}
+                    </div>
+                  </div>
+                  <span className={`reputation-chip ${reputationData.reputation_tier}`}>
+                    {t(`reputation.tier.${reputationData.reputation_tier}` as any)}
+                  </span>
+                </div>
+
+                {reputationData.events.length === 0 ? (
+                  <p className="muted">{t("reputation.empty")}</p>
+                ) : (
+                  <ul className="reputation-list">
+                    {reputationData.events.map((ev) => (
+                      <li key={ev.id} className="reputation-row">
+                        <div>
+                          <div style={{ fontWeight: 600 }}>
+                            {t(`reputation.reason.${ev.reason_code}` as any)}
+                          </div>
+                          <div className="muted" style={{ fontSize: "12px" }}>
+                            {ev.report_reference ? `${ev.report_reference} · ` : ""}
+                            {new Date(ev.created_at).toLocaleString(locale)} ·{" "}
+                            {t("reputation.points", { points: ev.balance_after })}
+                          </div>
+                        </div>
+                        <span className={`reputation-delta ${ev.delta > 0 ? "pos" : "neg"}`}>
+                          {ev.delta > 0 ? `+${ev.delta}` : ev.delta}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </>
+            ) : null}
           </section>
         </div>
       )}

@@ -12,7 +12,28 @@ export interface StoredUser {
   email?: string | null;
   phone?: string | null;
   role: "citizen" | "admin" | "nigam" | "reviewer" | "operator";
+  reputation_points?: number;
+  reputation_tier?: "good" | "watch" | "low";
   created_at?: string;
+}
+
+export interface ReputationEvent {
+  id: string;
+  delta: number;
+  balance_after: number;
+  reason_code: string;
+  report_id?: string | null;
+  report_reference?: string | null;
+  issue_id?: string | null;
+  details: Record<string, any>;
+  created_at: string;
+}
+
+export interface ReputationSummary {
+  reputation_points: number;
+  reputation_tier: "good" | "watch" | "low";
+  priority_multiplier: number;
+  events: ReputationEvent[];
 }
 
 export interface AuthOptions {
@@ -36,8 +57,11 @@ export interface PriorityBreakdown {
   computed_at: string;
   eligible_reporters?: number | null;
   citizen_upvotes?: number | null;
+  total_supporters?: number | null;
   report_count?: number | null;
   zone_traffic_weight?: number | null;
+  reporter_reputation?: number | null;
+  reputation_multiplier?: number | null;
 }
 
 export interface YoloDetection {
@@ -503,6 +527,33 @@ export async function identity(): Promise<{ token: string; user: StoredUser } | 
     return { token, user };
   }
   return null;
+}
+
+export async function refreshMe(): Promise<StoredUser | null> {
+  const token = getStoredToken();
+  if (!token) return null;
+  try {
+    const fresh = await request("/api/v1/auth/me");
+    if (fresh?.id) {
+      setSession(token, fresh);
+      return fresh as StoredUser;
+    }
+  } catch {
+    // Keep existing cached session if transient error occurs
+  }
+  return getStoredUser();
+}
+
+export async function getMyReputation(): Promise<ReputationSummary> {
+  if (OFFLINE_DEMO) {
+    return {
+      reputation_points: 100,
+      reputation_tier: "good",
+      priority_multiplier: 1.0,
+      events: [],
+    };
+  }
+  return request("/api/v1/auth/me/reputation");
 }
 
 export function reportPhotoUrl(path: string): string {

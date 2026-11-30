@@ -7,6 +7,7 @@ from sqlalchemy import Connection, Engine, text
 
 from app.domain.geography import IssuePoint, assign_area
 from app.domain.issue_locks import category_locks
+from app.domain.reputation import apply_report_admitted
 from app.issue_schemas import IssueSummary
 from app.jobs import claim, fail_job, finish
 
@@ -272,6 +273,9 @@ def link(
         reason,
         {"report_id": str(report["id"]), "method": method},
     )
+    apply_report_admitted(
+        connection, user_id=report["reporter_id"], report_id=report["id"], issue_id=issue_id
+    )
     refresh_aggregates(connection, issue_id)
 
 
@@ -318,7 +322,9 @@ def admit(connection: Connection, report_id: UUID, revision: int) -> None:
     """),
         {"id": report_id},
     ).scalar_one()
-    if (accuracy is None and not reviewed) or (accuracy is not None and accuracy > 25):
+    if (report["confirmed_point"] is None and not reviewed) or (
+        accuracy is not None and accuracy > 25
+    ):
         hold(connection, report_id, "location_quality_requires_review")
         return
     reused: bool = connection.execute(

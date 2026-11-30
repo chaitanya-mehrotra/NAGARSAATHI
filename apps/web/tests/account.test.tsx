@@ -34,4 +34,20 @@ describe("account menu", () => {
     fireEvent.pointerDown(document.body);
     expect(screen.queryByRole("menu")).toBeNull();
   });
+
+  it("shows citizen reputation pill and triggers history action when provided", () => {
+    const openRep = vi.fn();
+    render(
+      <AccountMenu
+        user={{ name: "Priya N", role: "citizen", reputation_points: 90, reputation_tier: "good" }}
+        onSignOut={() => {}}
+        onOpenReputation={openRep}
+      />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Priya N, Citizen/ }));
+    expect(screen.getByText(/90 \/ 100 pts/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Reputation history" }));
+    expect(openRep).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
 });

@@ -12,6 +12,7 @@ from app.domain.enums import ValidationDecision
 from app.domain.geography import IssuePoint, assign_area
 from app.domain.issue_locks import category_locks
 from app.domain.issues import event, refresh_aggregates
+from app.domain.reputation import apply_report_rejection, refund_yolo_if_penalized
 from app.domain.validation import store_result
 from app.intake import report_detail
 from app.intake_schemas import Actor, ReportDetail
@@ -263,4 +264,16 @@ def decide(
     )
     if accepted and assignment.state == "located":
         enqueue(connection, report_id, revision, "admit_report")
+    if accepted:
+        refund_yolo_if_penalized(
+            connection, user_id=row["reporter_id"], report_id=report_id, actor_id=actor.id
+        )
+    elif body.decision == "rejected":
+        apply_report_rejection(
+            connection,
+            user_id=row["reporter_id"],
+            report_id=report_id,
+            actor_id=actor.id,
+            reason=body.reason,
+        )
     return report_detail(connection, report_id, actor)

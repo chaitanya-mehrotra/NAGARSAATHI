@@ -10,6 +10,7 @@ from sqlalchemy import Connection, Engine, text
 from app.adapters.interfaces import PhotoValidator
 from app.adapters.validation import FixtureValidator, HumanDecisionRequired
 from app.domain.geography import IssuePoint, assign_area
+from app.domain.reputation import apply_yolo_invalidation
 from app.domain.validation import mapped_category, store_result
 from app.schemas import ValidationRequest, ValidationResult
 
@@ -192,6 +193,15 @@ def process_once(
                     "suspicious_reason": suspicious_reason,
                 },
             )
+            if is_suspicious and any(r.provider == "model" for r in results):
+                apply_yolo_invalidation(
+                    connection,
+                    user_id=current["reporter_id"],
+                    report_id=report_id,
+                    revision=current["content_revision"],
+                    claimed_category=current["claimed_category"],
+                    reason=suspicious_reason,
+                )
             if accepted and location.state == "located":
                 enqueue(connection, report_id, current["content_revision"], "admit_report")
             finish(connection, job["id"], worker)

@@ -1,8 +1,15 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { LogOut, ShieldCheck, Smartphone } from "lucide-react";
+import { Award, LogOut, ShieldCheck, Smartphone } from "lucide-react";
 import { useI18n } from "../i18n";
 
-type Person = { name: string; email?: string | null; phone?: string | null; role: string };
+type Person = {
+  name: string;
+  email?: string | null;
+  phone?: string | null;
+  role: string;
+  reputation_points?: number;
+  reputation_tier?: string;
+};
 
 export function initials(name: string): string {
   const words = name.trim().split(/\s+/).filter(Boolean);
@@ -24,10 +31,12 @@ export function AccountMenu({
   user,
   onSignOut,
   onLinkPhone,
+  onOpenReputation,
 }: {
   user: Person;
   onSignOut: () => void;
   onLinkPhone?: () => void;
+  onOpenReputation?: () => void;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -56,6 +65,13 @@ export function AccountMenu({
   }, [open]);
 
   const role = t(ROLE_KEYS[user.role] ?? "account.role.citizen");
+  const tier =
+    user.reputation_tier === "good" ||
+    user.reputation_tier === "watch" ||
+    user.reputation_tier === "low"
+      ? user.reputation_tier
+      : "good";
+  const tierLabel = t(`reputation.tier.${tier}` as any);
 
   return (
     <div className="account" ref={root}>
@@ -84,7 +100,26 @@ export function AccountMenu({
             {user.email && <span>{user.email}</span>}
             {user.phone && <span>{user.phone}</span>}
             <span className={"account-role" + (isAdmin ? " admin" : "")}>{role}</span>
+            {user.role === "citizen" && user.reputation_points != null && (
+              <span className={`reputation-chip ${tier}`}>
+                {t("reputation.points", { points: user.reputation_points })} · {tierLabel}
+              </span>
+            )}
           </div>
+          {onOpenReputation && user.role === "citizen" && (
+            <button
+              type="button"
+              role="menuitem"
+              className="account-item"
+              onClick={() => {
+                setOpen(false);
+                onOpenReputation();
+              }}
+            >
+              <Award size={16} />
+              {t("reputation.history")}
+            </button>
+          )}
           {onLinkPhone && user.role === "citizen" && !user.phone && (
             <button
               type="button"

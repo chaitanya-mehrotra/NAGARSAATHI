@@ -18,7 +18,17 @@ from app.domain.report_status import (
     REPORT_WITH_ISSUE_SQL,
 )
 from app.domain.issues import event as issue_event
-from app.domain.priority import refresh as refresh_priority
+from app.domain.priority import (
+    preview_report_priority,
+    refresh as refresh_priority,
+)
+from app.domain.reputation import (
+    apply_issue_resolved,
+    apply_report_rejection,
+    apply_upvote_change,
+    priority_multiplier,
+    reputation_tier,
+)
 from app.intake import report_detail
 from app.intake_schemas import Actor
 from app.routes.auth_routes import CurrentActor
@@ -94,7 +104,7 @@ def soft_delete_report(
 
     with request.app.state.engine.begin() as connection:
         report = connection.execute(
-            text("SELECT id, area_id FROM reports WHERE id=:id AND deleted_at IS NULL"),
+            text("SELECT id, area_id, reporter_id FROM reports WHERE id=:id AND deleted_at IS NULL"),
             {"id": report_id},
         ).mappings().one_or_none()
         if not report:
@@ -288,6 +298,14 @@ def list_complaints(
         count_query = f"SELECT COUNT(*) FROM {REPORT_WITH_ISSUE_SQL} WHERE {where_clause}"
         total = connection.execute(text(count_query), params).scalar_one()
 
+        # When sorting by priority across mixed admitted/unadmitted reports in a pilot-sized set,
+        # score unadmitted reports before slicing so they rank accurately across pages.
+        presort_priority = sort not in {"newest", "oldest"} and total <= 200
+        query_params = dict(params)
+        if presort_priority:
+            query_params["limit"] = 200
+            query_params["offset"] = 0
+
         select_query = f"""
             SELECT
                 r.id,
@@ -305,6 +323,9 @@ def list_complaints(
                 (SELECT a.display_name FROM areas a WHERE a.id = r.area_id) AS area_name,
                 m.id as media_id,
                 u.display_name as citizen_name,
+                u.reputation_points as reporter_reputation,
+                COALESCE(u.role, 'citizen') as reporter_role,
+                COALESCE(i.critical_override, false) as critical_override,
                 ps.score as priority_score,
                 votes.upvote_count, votes.upvoted, r.reporter_id = :viewer AS own_report,
                 CASE WHEN i.critical_override THEN 'critical' ELSE ps.band END as priority_band,
@@ -334,25 +355,56 @@ def list_complaints(
             ORDER BY {order_clause}, r.id
             LIMIT :limit OFFSET :offset
         """
-        rows = connection.execute(text(select_query), params).mappings().all()
+        rows = connection.execute(text(select_query), query_params).mappings().all()
 
+        viewer_is_staff = (
+            actor.has_role(Role.ADMIN) or actor.has_role(Role.NIGAM) or actor.has_role(Role.REVIEWER)
+        )
         items = []
         for row in rows:
             item = dict(row)
+            is_critical = bool(item.pop("critical_override", False))
+            is_own = bool(item.pop("own_report"))
+            raw_rep = item.pop("reporter_reputation", None)
+            rep_role = item.pop("reporter_role", "citizen")
+            show_rep = (viewer_is_staff or is_own) and rep_role == "citizen" and raw_rep is not None
+            item["reporter_reputation"] = int(raw_rep) if show_rep else None
+            item["reporter_reputation_tier"] = reputation_tier(int(raw_rep)) if show_rep else None
             item["can_upvote"] = (
-                not item.pop("own_report")
+                not is_own
                 and (item["upvoted"] or item["status"] in VOTABLE_STATUSES)
                 and not any(grant.role != Role.CITIZEN for grant in actor.grants)
             )
-            item["id"] = str(item["id"])
+            report_uuid = item["id"]
+            item["id"] = str(report_uuid)
             item["is_suspicious"] = bool(item.get("is_suspicious", False))
             item["suspicious_reason"] = item.get("suspicious_reason")
             item["status_hint"] = status_hint(item.pop("report_state"), item.pop("raw_review_reason"))
             item["photo_url"] = f"/api/v1/media/{item['media_id']}/content" if item.get("media_id") else None
             raw_score = item.get("priority_score")
-            item["priority_score"] = None if raw_score is None else round(float(raw_score), 2)
-            item["priority_band"] = item.get("priority_band")
+            if raw_score is None:
+                pv = preview_report_priority(connection, report_uuid)
+                if pv is not None:
+                    item["priority_score"] = round(float(pv.score), 2)
+                    item["priority_band"] = pv.band
+                else:
+                    item["priority_score"] = None
+                    item["priority_band"] = None
+            else:
+                item["priority_score"] = round(float(raw_score), 2)
+                item["priority_band"] = item.get("priority_band")
+            item["_sort_key"] = (
+                1 if is_critical else 0,
+                item["priority_score"] if item["priority_score"] is not None else -1.0,
+                item["created_at"].timestamp() if item.get("created_at") else 0.0,
+            )
             items.append(item)
+
+        if presort_priority:
+            items.sort(key=lambda x: x["_sort_key"], reverse=True)
+            items = items[offset : offset + limit]
+        for item in items:
+            item.pop("_sort_key", None)
 
         return {"items": items, "total": total}
 
@@ -381,12 +433,31 @@ def get_complaint_detail(report_id: UUID, request: Request, actor: CurrentActor)
             text(f"SELECT {VOTE_SUMMARY_SQL} FROM complaint_upvotes v WHERE v.report_id = :id"),
             {"id": report_id, "viewer": actor.id},
         ).mappings().one())
+        rep_row = connection.execute(
+            text("""
+                SELECT r.reporter_id, u.reputation_points AS reporter_reputation,
+                       COALESCE(u.role, 'citizen') AS reporter_role
+                FROM reports r
+                LEFT JOIN users u ON u.id = r.reporter_id
+                WHERE r.id = :id
+            """),
+            {"id": report_id},
+        ).mappings().one()
+        viewer_is_staff = (
+            actor.has_role(Role.ADMIN) or actor.has_role(Role.NIGAM) or actor.has_role(Role.REVIEWER)
+        )
+        show_rep = (
+            (viewer_is_staff or rep_row["reporter_id"] == actor.id)
+            and rep_row["reporter_role"] == "citizen"
+            and rep_row["reporter_reputation"] is not None
+        )
+        out["reporter_reputation"] = int(rep_row["reporter_reputation"]) if show_rep else None
+        out["reporter_reputation_tier"] = (
+            reputation_tier(int(rep_row["reporter_reputation"])) if show_rep else None
+        )
         out["can_upvote"] = (
             not any(grant.role != Role.CITIZEN for grant in actor.grants)
-            and connection.execute(
-                text("SELECT reporter_id != :viewer FROM reports WHERE id = :id"),
-                {"id": report_id, "viewer": actor.id},
-            ).scalar_one()
+            and rep_row["reporter_id"] != actor.id
             and (out["upvoted"] or out["status"] in VOTABLE_STATUSES)
         )
 
@@ -409,25 +480,34 @@ def get_complaint_detail(report_id: UUID, request: Request, actor: CurrentActor)
                 ).scalar_one()
             )
             pv = priority_view(connection, detail.issue_id)
-            if pv is not None:
-                priority_score = round(float(pv.score), 2)
-                priority_band = pv.band
-                priority_breakdown = {
-                    "score": priority_score,
-                    "band": pv.band,
-                    "factors": pv.factors,
-                    "contributions": {k: round(float(v), 2) for k, v in pv.contributions.items()},
-                    "flags": pv.flags,
-                    "age_hours": round(float(pv.age_hours), 1),
-                    "overdue": pv.overdue,
-                    "urgency_source": pv.urgency_source,
-                    "policy_version": pv.policy_version,
-                    "computed_at": pv.computed_at.isoformat(),
-                    "eligible_reporters": pv.inputs.get("eligible_reporters"),
-                    "citizen_upvotes": pv.inputs.get("citizen_upvotes"),
-                    "report_count": pv.inputs.get("report_count"),
-                    "zone_traffic_weight": pv.inputs.get("zone_traffic_weight", 1.0),
-                }
+        else:
+            pv = preview_report_priority(connection, report_id)
+
+        if pv is not None:
+            priority_score = round(float(pv.score), 2)
+            priority_band = pv.band
+            rep_val = pv.inputs.get("reporter_reputation")
+            priority_breakdown = {
+                "score": priority_score,
+                "band": pv.band,
+                "factors": pv.factors,
+                "contributions": {k: round(float(v), 2) for k, v in pv.contributions.items()},
+                "flags": pv.flags,
+                "age_hours": round(float(pv.age_hours), 1),
+                "overdue": pv.overdue,
+                "urgency_source": pv.urgency_source,
+                "policy_version": pv.policy_version,
+                "computed_at": pv.computed_at.isoformat(),
+                "eligible_reporters": pv.inputs.get("eligible_reporters"),
+                "citizen_upvotes": pv.inputs.get("citizen_upvotes"),
+                "total_supporters": pv.inputs.get("total_supporters"),
+                "report_count": pv.inputs.get("report_count"),
+                "zone_traffic_weight": pv.inputs.get("zone_traffic_weight", 1.0),
+                "reporter_reputation": rep_val,
+                "reputation_multiplier": priority_multiplier(
+                    float(rep_val) if isinstance(rep_val, (int, float)) else None
+                ),
+            }
         out["duplicate_count"] = duplicate_count
         out["priority_score"] = priority_score
         out["priority_band"] = priority_band
@@ -466,8 +546,17 @@ def set_complaint_upvote(
         else:
             mutation = "DELETE FROM complaint_upvotes WHERE report_id = :id AND voter_id = :viewer"
         changed = connection.execute(text(mutation), params).rowcount
-        if changed and report["issue_id"] is not None:
-            refresh_priority(connection, report["issue_id"], report["row_version"])
+        if changed:
+            apply_upvote_change(
+                connection,
+                author_id=report["reporter_id"],
+                voter_id=actor.id,
+                report_id=report_id,
+                issue_id=report["issue_id"],
+                upvoted=body.upvoted,
+            )
+            if report["issue_id"] is not None:
+                refresh_priority(connection, report["issue_id"], report["row_version"])
         return dict(connection.execute(
             text(f"SELECT {VOTE_SUMMARY_SQL} FROM complaint_upvotes v WHERE v.report_id = :id"),
             params,
@@ -490,7 +579,7 @@ def update_complaint_review(
     with request.app.state.engine.begin() as connection:
         if body.status:
             current = connection.execute(
-                text(f"SELECT r.state, irl.issue_id, i.status AS issue_status FROM {REPORT_WITH_ISSUE_SQL} WHERE r.id = :id AND r.deleted_at IS NULL"),
+                text(f"SELECT r.reporter_id, r.state, irl.issue_id, i.status AS issue_status FROM {REPORT_WITH_ISSUE_SQL} WHERE r.id = :id AND r.deleted_at IS NULL"),
                 {"id": report_id},
             ).mappings().first()
             if current is None:
@@ -514,11 +603,21 @@ def update_complaint_review(
                     from_state=current["issue_status"],
                     to_state=body.status,
                 )
+                if body.status == "resolved" and current["issue_status"] != "resolved":
+                    apply_issue_resolved(connection, issue_id=current["issue_id"], actor_id=actor.id)
             elif not accepted and body.status in REPORT_REVIEW_STATUSES:
                 connection.execute(
                     text("UPDATE reports SET state=:state, updated_at=NOW() WHERE id=:id"),
                     {"state": body.status, "id": report_id},
                 )
+                if body.status == "rejected":
+                    apply_report_rejection(
+                        connection,
+                        user_id=current["reporter_id"],
+                        report_id=report_id,
+                        actor_id=actor.id,
+                        reason=body.priority_reason,
+                    )
             else:
                 allowed = ISSUE_REVIEW_STATUSES if accepted else REPORT_REVIEW_STATUSES
                 raise HTTPException(
@@ -584,7 +683,7 @@ def deduplicate_keep_one(
 
     with request.app.state.engine.begin() as connection:
         report = connection.execute(
-            text("SELECT id, area_id FROM reports WHERE id=:id AND deleted_at IS NULL"),
+            text("SELECT id, area_id, reporter_id FROM reports WHERE id=:id AND deleted_at IS NULL"),
             {"id": report_id},
         ).mappings().one_or_none()
         if not report:
@@ -632,6 +731,23 @@ def deduplicate_keep_one(
 
         deleted_count = 0
         for dup_id in duplicate_report_ids:
+            # Preserve unique citizen upvotes from the duplicate onto the kept report
+            # before soft-deleting the duplicate (never allow self-upvoting).
+            connection.execute(
+                text("""
+                    INSERT INTO complaint_upvotes (report_id, voter_id)
+                    SELECT :kept_id, v.voter_id
+                    FROM complaint_upvotes v
+                    WHERE v.report_id = :dup_id
+                      AND v.voter_id <> :kept_reporter_id
+                    ON CONFLICT DO NOTHING
+                """),
+                {
+                    "kept_id": report_id,
+                    "dup_id": dup_id,
+                    "kept_reporter_id": report["reporter_id"],
+                },
+            )
             # Soft-delete the redundant report to hide it from complaint lists while keeping its
             # issue_report_links row active so the issue retains full independent reporter support,
             # earliest acceptance age, and its computed priority score.
@@ -661,6 +777,14 @@ def deduplicate_keep_one(
                 },
             )
             deleted_count += 1
+
+        if deleted_count > 0 and issue_id is not None:
+            issue_rev = connection.execute(
+                text("SELECT row_version FROM issues WHERE id=:issue_id"),
+                {"issue_id": issue_id},
+            ).scalar_one_or_none()
+            if issue_rev is not None:
+                refresh_priority(connection, issue_id, int(issue_rev))
 
     return {
         "status": "ok",

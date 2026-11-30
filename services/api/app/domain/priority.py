@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from sqlalchemy import Connection, Engine, text
 
 from app.domain.issue_locks import priority_lock
+from app.domain.reputation import LOW_TRUST_THRESHOLD
 from app.domain.scoring import score
 from app.jobs import claim, finish
 from app.priority_schemas import CategoryPolicy, Policy, PriorityView, ScoreInputs
@@ -56,25 +57,30 @@ def policy_from(row: Any) -> Policy:
     )
 
 
-def location_context(
-    connection: Connection, issue_id: UUID, snapshot: UUID, policy: Policy
+def _location_context_for_geom(
+    connection: Connection,
+    table: str,
+    geom_col: str,
+    row_id: UUID,
+    snapshot_id: UUID,
+    policy: Policy,
 ) -> dict[str, Any]:
     row = (
         connection.execute(
-            text("""
-      SELECT s.coverage_complete AND ST_Covers(s.coverage,ST_Buffer(i.geom,:radius)::geometry)
+            text(f"""
+      SELECT s.coverage_complete AND ST_Covers(s.coverage,ST_Buffer(t.{geom_col},:radius)::geometry)
                AS complete,
-        (SELECT min(ST_Distance(p.geom,i.geom)) FROM pois p
+        (SELECT min(ST_Distance(p.geom,t.{geom_col})) FROM pois p
          WHERE p.snapshot_id=s.id AND p.type='school') AS school,
-        (SELECT min(ST_Distance(p.geom,i.geom)) FROM pois p
+        (SELECT min(ST_Distance(p.geom,t.{geom_col})) FROM pois p
          WHERE p.snapshot_id=s.id AND p.type='hospital') AS hospital,
         EXISTS(SELECT 1 FROM pois p WHERE p.snapshot_id=s.id AND p.type='major_road'
-               AND ST_DWithin(p.geom,i.geom,:road)) AS major_road
-      FROM issues i CROSS JOIN poi_snapshots s WHERE i.id=:issue AND s.id=:snapshot
+               AND ST_DWithin(p.geom,t.{geom_col},:road)) AS major_road
+      FROM {table} t CROSS JOIN poi_snapshots s WHERE t.id=:row_id AND s.id=:snapshot
     """),
             {
-                "issue": issue_id,
-                "snapshot": snapshot,
+                "row_id": row_id,
+                "snapshot": snapshot_id,
                 "radius": policy.poi_radius_m,
                 "road": policy.major_road_distance_m,
             },
@@ -83,11 +89,17 @@ def location_context(
         .one()
     )
     return {
-        "coverage_complete": row["complete"],
+        "coverage_complete": bool(row["complete"]),
         "school_distance_m": row["school"],
         "hospital_distance_m": row["hospital"],
-        "major_road": row["major_road"],
+        "major_road": bool(row["major_road"]),
     }
+
+
+def location_context(
+    connection: Connection, issue_id: UUID, snapshot: UUID, policy: Policy
+) -> dict[str, Any]:
+    return _location_context_for_geom(connection, "issues", "geom", issue_id, snapshot, policy)
 
 
 def snapshot(
@@ -106,12 +118,21 @@ def snapshot(
         text("SELECT COALESCE(traffic_weight, 1.0) FROM areas WHERE id=:area_id"),
         {"area_id": issue["area_id"]},
     ).scalar_one_or_none() or 1.0
-    inputs = ScoreInputs(
-        as_of=as_of,
-        first_accepted_at=issue["first_accepted_at"],
-        category=issue["category_code"],
-        eligible_reporters=eligible,
-        citizen_upvotes=connection.execute(
+    reporter_reputation = connection.execute(
+        text("""
+            SELECT CASE
+                WHEN bool_or(COALESCE(u.role, 'citizen') <> 'citizen') THEN NULL
+                ELSE MAX(u.reputation_points)::double precision
+            END
+            FROM issue_report_links l
+            JOIN reports r ON r.id=l.report_id
+            JOIN users u ON u.id=r.reporter_id
+            WHERE l.issue_id=:id AND l.active AND l.independent_evidence AND u.active
+        """),
+        {"id": issue["id"]},
+    ).scalar_one_or_none()
+    citizen_upvotes = int(
+        connection.execute(
             text("""
                 SELECT count(DISTINCT v.voter_id)
                 FROM issue_report_links l
@@ -119,14 +140,46 @@ def snapshot(
                 JOIN complaint_upvotes v ON v.report_id=r.id
                 JOIN users u ON u.id=v.voter_id
                 WHERE l.issue_id=:id AND l.active AND r.deleted_at IS NULL AND u.active
+                  AND u.reputation_points >= :min_voter_rep
             """),
-            {"id": issue["id"]},
-        ).scalar_one(),
+            {"id": issue["id"], "min_voter_rep": LOW_TRUST_THRESHOLD},
+        ).scalar_one()
+    )
+    total_supporters = int(
+        connection.execute(
+            text("""
+                SELECT count(DISTINCT person_id) FROM (
+                    SELECT r.reporter_id AS person_id
+                    FROM issue_report_links l
+                    JOIN reports r ON r.id=l.report_id
+                    JOIN users u ON u.id=r.reporter_id
+                    WHERE l.issue_id=:id AND l.active AND l.independent_evidence AND u.active
+                    UNION
+                    SELECT v.voter_id AS person_id
+                    FROM issue_report_links l
+                    JOIN reports r ON r.id=l.report_id
+                    JOIN complaint_upvotes v ON v.report_id=r.id
+                    JOIN users u ON u.id=v.voter_id
+                    WHERE l.issue_id=:id AND l.active AND r.deleted_at IS NULL AND u.active
+                      AND u.reputation_points >= :min_voter_rep
+                ) supporters
+            """),
+            {"id": issue["id"], "min_voter_rep": LOW_TRUST_THRESHOLD},
+        ).scalar_one()
+    )
+    inputs = ScoreInputs(
+        as_of=as_of,
+        first_accepted_at=issue["first_accepted_at"],
+        category=issue["category_code"],
+        eligible_reporters=eligible,
+        citizen_upvotes=citizen_upvotes,
+        total_supporters=total_supporters,
         severity_override=issue["severity_override"],
         urgency_override=issue["urgency_override"],
         critical_override=issue["critical_override"],
         critical_review_due_at=issue["critical_review_due_at"],
         zone_traffic_weight=traffic_weight,
+        reporter_reputation=float(reporter_reputation) if reporter_reputation is not None else None,
         **location_context(connection, issue["id"], scoring_epoch["poi_snapshot_id"], policy),
     )
     recent: int = connection.execute(
@@ -187,6 +240,138 @@ def snapshot(
         if changed is None:
             raise HTTPException(409, "Issue changed while computing priority")
     return snapshot_id
+
+
+def preview_report_priority(
+    connection: Connection,
+    report_id: UUID,
+    now: datetime | None = None,
+) -> PriorityView | None:
+    """Compute a live provisional priority score for a submitted report not yet linked."""
+    now = now or datetime.now(UTC)
+    report = (
+        connection.execute(
+            text("""
+                SELECT r.id, r.pilot_id, r.area_id, r.reporter_id,
+                       r.claimed_category, r.canonical_category, r.received_at, r.state,
+                       r.validation_revision,
+                       r.confirmed_point IS NOT NULL AS has_point,
+                       COALESCE(a.traffic_weight, 1.0) AS traffic_weight,
+                       u.reputation_points,
+                       COALESCE(u.role, 'citizen') AS reporter_role,
+                       u.active AS reporter_active
+                FROM reports r
+                LEFT JOIN areas a ON a.id = r.area_id
+                LEFT JOIN users u ON u.id = r.reporter_id
+                WHERE r.id = :id AND r.deleted_at IS NULL
+            """),
+            {"id": report_id},
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if report is None or int(report["validation_revision"] or 0) < 1:
+        return None
+    scoring_epoch = active_epoch(connection, report["pilot_id"])
+    if scoring_epoch is None:
+        return None
+    policy = policy_from(scoring_epoch)
+    category = report["canonical_category"] or report["claimed_category"]
+    if category not in policy.categories:
+        return None
+
+    loc = (
+        _location_context_for_geom(
+            connection,
+            "reports",
+            "confirmed_point",
+            report_id,
+            scoring_epoch["poi_snapshot_id"],
+            policy,
+        )
+        if report["has_point"]
+        else {
+            "coverage_complete": False,
+            "school_distance_m": None,
+            "hospital_distance_m": None,
+            "major_road": False,
+        }
+    )
+    citizen_upvotes = int(
+        connection.execute(
+            text("""
+                SELECT count(DISTINCT v.voter_id)
+                FROM complaint_upvotes v
+                JOIN users u ON u.id = v.voter_id
+                WHERE v.report_id = :id AND u.active
+                  AND u.reputation_points >= :min_voter_rep
+            """),
+            {"id": report_id, "min_voter_rep": LOW_TRUST_THRESHOLD},
+        ).scalar_one()
+    )
+    eligible = 1 if report["reporter_active"] else 0
+    total_supporters = int(
+        connection.execute(
+            text("""
+                SELECT count(DISTINCT person_id) FROM (
+                    SELECT r.reporter_id AS person_id
+                    FROM reports r
+                    JOIN users u ON u.id = r.reporter_id
+                    WHERE r.id = :id AND u.active
+                    UNION
+                    SELECT v.voter_id AS person_id
+                    FROM complaint_upvotes v
+                    JOIN users u ON u.id = v.voter_id
+                    WHERE v.report_id = :id AND u.active
+                      AND u.reputation_points >= :min_voter_rep
+                ) supporters
+            """),
+            {"id": report_id, "min_voter_rep": LOW_TRUST_THRESHOLD},
+        ).scalar_one()
+    )
+    reporter_rep = (
+        float(report["reputation_points"])
+        if report["reporter_active"]
+        and report["reporter_role"] == "citizen"
+        and report["reputation_points"] is not None
+        else None
+    )
+    inputs = ScoreInputs(
+        as_of=now,
+        first_accepted_at=report["received_at"],
+        category=category,
+        eligible_reporters=eligible,
+        citizen_upvotes=citizen_upvotes,
+        total_supporters=total_supporters,
+        zone_traffic_weight=float(report["traffic_weight"] or 1.0),
+        reporter_reputation=reporter_rep,
+        **loc,
+    )
+    result = score(inputs, policy)
+    flags = list(result.flags)
+    if report["state"] != "admitted" and "awaiting_review_provisional" not in flags:
+        flags.append("awaiting_review_provisional")
+    return PriorityView(
+        **{**result.model_dump(), "flags": flags},
+        policy_version=scoring_epoch["version"],
+        epoch_id=scoring_epoch["id"],
+        poi_version=scoring_epoch["poi_version"],
+        as_of=now,
+        computed_at=now,
+        issue_revision=0,
+        stale=False,
+        provisional=True,
+        inputs={
+            **inputs.model_dump(mode="json"),
+            "eligible_reporters": eligible,
+            "citizen_upvotes": citizen_upvotes,
+            "total_supporters": total_supporters,
+            "report_count": 1,
+            "zone_traffic_weight": float(report["traffic_weight"] or 1.0),
+            "reporter_reputation": reporter_rep,
+        },
+        input_hash="",
+    )
 
 
 def view(

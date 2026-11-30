@@ -42,8 +42,8 @@ def test_list_returns_area_name_and_hint_but_not_the_raw_reason(card_api):
         connection.execute(
             text("""
                 INSERT INTO reports (id, public_reference, reporter_id, description, claimed_category, state,
-                    review_reason, confirmed_point, area_id, boundary_version)
-                VALUES (:id, :ref, :u, :d, 'pothole', 'awaiting_review', 'photo_needs_review',
+                    validation_revision, review_reason, confirmed_point, area_id, boundary_version)
+                VALUES (:id, :ref, :u, :d, 'pothole', 'awaiting_review', 1, 'photo_needs_review',
                     ST_SetSRID(ST_MakePoint(77.62, 12.92), 4326)::geography, :a, :bv)
             """),
             {"id": uuid4(), "ref": "NS-" + uuid4().hex.upper(), "u": body["user"]["id"], "d": marker,
@@ -53,8 +53,8 @@ def test_list_returns_area_name_and_hint_but_not_the_raw_reason(card_api):
     assert len(items) == 1
     assert items[0]["area_name"] == area["display_name"]
     assert items[0]["status_hint"] == "photo_unclear"
-    assert items[0]["priority_score"] is None
-    assert items[0]["priority_band"] is None
+    assert isinstance(items[0]["priority_score"], float)
+    assert items[0]["priority_band"] in {"low", "medium", "high", "critical"}
     assert "raw_review_reason" not in items[0] and "report_state" not in items[0]
 
 
@@ -153,11 +153,13 @@ def test_deduplicate_keep_one_preserves_issue_priority_score_and_reporter_suppor
         assert vote.status_code == 200, vote.text
         assert vote.json() == {"upvoted": True, "upvote_count": 1}
     voted = client.get(f"/api/v1/complaints/{r2}", headers=headers).json()
-    assert voted["priority_breakdown"]["contributions"]["citizen_upvotes"] == 0.5
-    assert voted["priority_score"] == pytest.approx(score_before + 0.5, abs=0.1)
-    for report_id in (r1, r2):
-        vote = client.put(f"/api/v1/complaints/{report_id}/upvote", json={"upvoted": False}, headers=citizen_headers)
-        assert vote.json() == {"upvoted": False, "upvote_count": 0}
+    assert voted["priority_breakdown"]["total_supporters"] == 3
+    assert voted["priority_score"] > score_before
+    # Keeping r2 after deduplicating r1 preserves the upvote that was cast on r1.
+    assert client.put(f"/api/v1/complaints/{r2}/upvote", json={"upvoted": False}, headers=citizen_headers).json() == {
+        "upvoted": False,
+        "upvote_count": 0,
+    }
 
     # Keep the NEWER report (r2) and deduplicate the older one (r1) — worst case for age + reporter reset.
     res = client.post(f"/api/v1/reports/{r2}/deduplicate-keep-one", headers=headers)
@@ -178,10 +180,13 @@ def test_deduplicate_keep_one_preserves_issue_priority_score_and_reporter_suppor
     after_list = client.get("/api/v1/complaints", params={"search": marker}, headers=headers).json()["items"]
     assert [item["id"] for item in after_list] == [str(r2)]
     assert after_list[0]["duplicate_count"] == 0
-    assert after_list[0]["priority_score"] == pytest.approx(score_before, abs=0.1)
+    assert after_list[0]["upvote_count"] == 1
+    assert after_list[0]["priority_score"] == pytest.approx(voted["priority_score"], abs=0.1)
 
     detail = client.get(f"/api/v1/complaints/{r2}", headers=headers).json()
     assert detail["duplicate_count"] == 0
-    assert detail["priority_score"] == pytest.approx(score_before, abs=0.1)
+    assert detail["upvote_count"] == 1
+    assert detail["priority_score"] == pytest.approx(voted["priority_score"], abs=0.1)
     assert detail["priority_breakdown"]["eligible_reporters"] == 2
+    assert detail["priority_breakdown"]["total_supporters"] == 3
     assert detail["priority_breakdown"]["report_count"] == 2

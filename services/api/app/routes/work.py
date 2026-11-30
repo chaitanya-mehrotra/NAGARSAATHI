@@ -12,6 +12,7 @@ from app.domain.issue_locks import category_locks
 from app.domain.issue_review import action_lock, audit, replay
 from app.domain.issues import event, summary
 from app.domain.priority import queue_refresh
+from app.domain.reputation import apply_issue_resolved
 from app.intake import verify_stored_media
 from app.intake_schemas import Actor
 from app.issue_schemas import IssueSummary
@@ -246,6 +247,8 @@ def action(issue_id: UUID, body: WorkAction, request: Request, actor: CurrentAct
             to_state=states[body.action],
         )
         audit(connection, actor, issue_id, "work_action", body, issue_id, row["row_version"] + 1)
+        if body.action == "verify":
+            apply_issue_resolved(connection, issue_id=issue_id, actor_id=actor.id)
         if body.action not in {"verify", "archive"}:
             queue_refresh(connection, {**dict(row), "row_version": row["row_version"] + 1})
         return summary(connection, issue_id)

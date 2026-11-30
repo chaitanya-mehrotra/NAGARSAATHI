@@ -2158,3 +2158,60 @@ textarea,
 .phone-resend-row { display: flex; justify-content: center; margin-top: 2px; }
 .complaint-row h4 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .complaint-row .status[title] { cursor: help; }
+
+/* Citizen reputation chips and history modal */
+.reputation-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  margin-top: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: #e6eef2;
+  color: var(--ink-soft);
+}
+.reputation-chip.good { background: #dcebe0; color: #1f5a3c; }
+.reputation-chip.watch { background: #f7ecc9; color: #5c4300; }
+.reputation-chip.low { background: #f4e1de; color: var(--critical); }
+.account-who .reputation-chip { font-size: 0.78rem; }
+.reputation-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  margin: 12px 0;
+  border-radius: 10px;
+  border: 1px solid var(--rule);
+  background: #f8fafb;
+}
+.reputation-list {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.reputation-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--rule-soft);
+  border-radius: 8px;
+  font-size: 0.88rem;
+}
+.reputation-delta {
+  font-family: var(--display);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.reputation-delta.pos { color: #1f5a3c; }
+.reputation-delta.neg { color: var(--critical); }

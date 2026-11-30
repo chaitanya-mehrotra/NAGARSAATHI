@@ -39,6 +39,7 @@ class ScoreInputs(Contract):
     category: str
     eligible_reporters: int = Field(ge=0)
     citizen_upvotes: int = Field(default=0, ge=0)
+    total_supporters: int | None = Field(default=None, ge=0)
     recent_reporters: int = Field(default=0, ge=0)
     severity_override: float | None = Field(default=None, allow_inf_nan=False)
     urgency_override: float | None = Field(default=None, allow_inf_nan=False)
@@ -49,6 +50,7 @@ class ScoreInputs(Contract):
     critical_override: bool = False
     critical_review_due_at: AwareDatetime | None = None
     zone_traffic_weight: float = Field(default=1.0, ge=0.5, le=3.0)
+    reporter_reputation: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False)
 
 
 class Score(Contract):

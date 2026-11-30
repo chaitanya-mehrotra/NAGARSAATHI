@@ -16,6 +16,11 @@ from sqlalchemy import Connection, text
 
 from app.auth import create_access_token, load_actor
 from app.domain.enums import Role
+from app.domain.reputation import (
+    DEFAULT_REPUTATION,
+    get_user_reputation_history,
+    reputation_tier,
+)
 from app.domain.report_status import DISPLAY_STATUS_SQL, DISPLAY_STATUSES, REPORT_WITH_ISSUE_SQL
 from app.intake_schemas import Actor
 from app.schemas import Contract
@@ -54,6 +59,8 @@ class UserProfile(Contract):
     email: str | None = None
     phone: str | None = None
     role: str
+    reputation_points: int = DEFAULT_REPUTATION
+    reputation_tier: str = "good"
     created_at: datetime
 
 
@@ -98,6 +105,19 @@ def _phone_columns_ready(connection: Connection) -> bool:
                 SELECT EXISTS (
                     SELECT 1 FROM information_schema.columns
                     WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'phone_e164'
+                )
+            """)
+        ).scalar_one()
+    )
+
+
+def _reputation_column_ready(connection: Connection) -> bool:
+    return bool(
+        connection.execute(
+            text("""
+                SELECT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'reputation_points'
                 )
             """)
         ).scalar_one()
@@ -228,10 +248,15 @@ def phone_sign_in(body: PhoneAuthRequest, request: Request) -> AuthResponse:
         if not _phone_columns_ready(connection):
             raise HTTPException(503, "Phone sign-in database migration has not been applied yet")
 
+        rep_col = (
+            "reputation_points"
+            if _reputation_column_ready(connection)
+            else f"{DEFAULT_REPUTATION} AS reputation_points"
+        )
         user = connection.execute(
-            text("""
+            text(f"""
                 SELECT id, auth_subject, display_name, email, phone_e164, supabase_user_id,
-                       COALESCE(role, 'citizen') AS user_role, created_at, active
+                       COALESCE(role, 'citizen') AS user_role, {rep_col}, created_at, active
                 FROM users
                 WHERE supabase_user_id = :sb_uid OR phone_e164 = :phone
                 ORDER BY (supabase_user_id = :sb_uid) DESC
@@ -250,6 +275,7 @@ def phone_sign_in(body: PhoneAuthRequest, request: Request) -> AuthResponse:
             auth_sub = user["auth_subject"]
             name = user["display_name"]
             email = user["email"]
+            rep_points = int(user["reputation_points"])
             created_at = user["created_at"]
             connection.execute(
                 text("""
@@ -265,6 +291,7 @@ def phone_sign_in(body: PhoneAuthRequest, request: Request) -> AuthResponse:
             auth_sub = f"phone:{sb_uid}"
             name = format_phone_display(phone_e164)
             email = None
+            rep_points = DEFAULT_REPUTATION
             created_at = datetime.now(UTC)
             connection.execute(
                 text("""
@@ -299,6 +326,8 @@ def phone_sign_in(body: PhoneAuthRequest, request: Request) -> AuthResponse:
             email=email,
             phone=phone_e164,
             role=user_role,
+            reputation_points=rep_points,
+            reputation_tier=reputation_tier(rep_points),
             created_at=created_at,
         ),
     )
@@ -321,10 +350,15 @@ def link_phone_to_account(
         if not _phone_columns_ready(connection):
             raise HTTPException(503, "Phone sign-in database migration has not been applied yet")
 
+        rep_col = (
+            "reputation_points"
+            if _reputation_column_ready(connection)
+            else f"{DEFAULT_REPUTATION} AS reputation_points"
+        )
         current = connection.execute(
-            text("""
+            text(f"""
                 SELECT id, display_name, email, phone_e164, supabase_user_id,
-                       COALESCE(role, 'citizen') AS user_role, created_at, active
+                       COALESCE(role, 'citizen') AS user_role, {rep_col}, created_at, active
                 FROM users WHERE id = :id FOR UPDATE
             """),
             {"id": actor.id},
@@ -367,6 +401,8 @@ def link_phone_to_account(
             email=current["email"],
             phone=phone_e164,
             role=current["user_role"],
+            reputation_points=int(current["reputation_points"]),
+            reputation_tier=reputation_tier(int(current["reputation_points"])),
             created_at=current["created_at"],
         )
 
@@ -400,15 +436,21 @@ def google_sign_in(body: GoogleAuthRequest, request: Request) -> AuthResponse:
             raise HTTPException(401, "Google sign-in expired or was already used. Try again")
         has_phone = _phone_columns_ready(connection)
         phone_col = "phone_e164" if has_phone else "NULL::text AS phone_e164"
+        rep_col = (
+            "reputation_points"
+            if _reputation_column_ready(connection)
+            else f"{DEFAULT_REPUTATION} AS reputation_points"
+        )
         user = connection.execute(
             text(f"""
-                SELECT id, auth_subject, display_name, email, {phone_col}, COALESCE(role, 'citizen') as user_role, created_at, active
+                SELECT id, auth_subject, display_name, email, {phone_col}, COALESCE(role, 'citizen') as user_role, {rep_col}, created_at, active
                 FROM users WHERE auth_subject=:sub OR email=:email
             """),
             {"sub": auth_sub, "email": email},
         ).mappings().first()
 
         user_phone: str | None = None
+        rep_points = DEFAULT_REPUTATION
         if user:
             if not user["active"]:
                 raise HTTPException(403, "Account has been deactivated. Contact administration.")
@@ -419,6 +461,7 @@ def google_sign_in(body: GoogleAuthRequest, request: Request) -> AuthResponse:
             created_at = user["created_at"]
             name = user["display_name"]
             user_phone = user["phone_e164"]
+            rep_points = int(user["reputation_points"])
             connection.execute(
                 text("UPDATE users SET auth_subject=:sub, email_verified=true WHERE id=:id"),
                 {"sub": auth_sub, "id": user_id},
@@ -447,7 +490,14 @@ def google_sign_in(body: GoogleAuthRequest, request: Request) -> AuthResponse:
         expires_delta=timedelta(hours=request.app.state.settings.session_expire_hours),
     )
     user_profile = UserProfile(
-        id=user_id, name=name, email=email, phone=user_phone, role=user_role, created_at=created_at
+        id=user_id,
+        name=name,
+        email=email,
+        phone=user_phone,
+        role=user_role,
+        reputation_points=rep_points,
+        reputation_tier=reputation_tier(rep_points),
+        created_at=created_at,
     )
     return AuthResponse(access_token=token, user=user_profile)
 
@@ -474,14 +524,23 @@ def demo_login(body: DemoLoginRequest, request: Request) -> AuthResponse:
     auth_sub = f"demo:{role}"
 
     with request.app.state.engine.begin() as connection:
+        rep_col = (
+            "reputation_points"
+            if _reputation_column_ready(connection)
+            else f"{DEFAULT_REPUTATION} AS reputation_points"
+        )
         user = connection.execute(
-            text("SELECT id, auth_subject, display_name, email, COALESCE(role, 'citizen') as user_role, created_at, active FROM users WHERE email=:email"),
+            text(
+                f"SELECT id, auth_subject, display_name, email, COALESCE(role, 'citizen') as user_role, {rep_col}, created_at, active FROM users WHERE email=:email"
+            ),
             {"email": email},
         ).mappings().one_or_none()
 
+        rep_points = DEFAULT_REPUTATION
         if user:
             user_id = user["id"]
             user_role = role
+            rep_points = int(user["reputation_points"])
             created_at = user["created_at"]
             connection.execute(
                 text("UPDATE users SET auth_subject=:sub, role=:role, active=true WHERE id=:id"),
@@ -523,6 +582,8 @@ def demo_login(body: DemoLoginRequest, request: Request) -> AuthResponse:
         name=name,
         email=email,
         role=user_role,
+        reputation_points=rep_points,
+        reputation_tier=reputation_tier(rep_points),
         created_at=created_at,
     )
     return AuthResponse(access_token=token, user=user_profile)
@@ -548,19 +609,41 @@ def auth_me(actor: CurrentActor, request: Request) -> UserProfile:
     with request.app.state.engine.connect() as connection:
         has_phone = _phone_columns_ready(connection)
         phone_col = "phone_e164" if has_phone else "NULL::text AS phone_e164"
+        rep_col = (
+            "reputation_points"
+            if _reputation_column_ready(connection)
+            else f"{DEFAULT_REPUTATION} AS reputation_points"
+        )
         user = connection.execute(
-            text(f"SELECT id, display_name, email, {phone_col}, COALESCE(role, 'citizen') as user_role, created_at FROM users WHERE id=:id"),
+            text(f"SELECT id, display_name, email, {phone_col}, COALESCE(role, 'citizen') as user_role, {rep_col}, created_at FROM users WHERE id=:id"),
             {"id": actor.id},
         ).mappings().one()
 
+    rep_points = int(user["reputation_points"])
     return UserProfile(
         id=user["id"],
         name=user["display_name"],
         email=user["email"],
         phone=user["phone_e164"],
         role=user["user_role"],
+        reputation_points=rep_points,
+        reputation_tier=reputation_tier(rep_points),
         created_at=user["created_at"],
     )
+
+
+@router.get("/auth/me/reputation")
+@compat_router.get("/auth/me/reputation")
+def auth_me_reputation(actor: CurrentActor, request: Request) -> dict[str, Any]:
+    with request.app.state.engine.connect() as connection:
+        if not _reputation_column_ready(connection):
+            return {
+                "reputation_points": DEFAULT_REPUTATION,
+                "reputation_tier": "good",
+                "priority_multiplier": 1.0,
+                "events": [],
+            }
+        return get_user_reputation_history(connection, actor.id)
 
 
 @router.post("/auth/logout")

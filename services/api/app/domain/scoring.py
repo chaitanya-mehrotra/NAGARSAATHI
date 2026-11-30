@@ -1,9 +1,7 @@
 import math
 
+from app.domain.reputation import GOOD_STANDING_MIN, MAX_REPUTATION, priority_multiplier
 from app.priority_schemas import Policy, Score, ScoreInputs
-
-UPVOTE_POINT_VALUE = 0.5
-UPVOTE_BOOST_CAP = 5.0
 
 
 def clamp(value: float) -> float:
@@ -41,12 +39,17 @@ def score(inputs: ScoreInputs, policy: Policy) -> Score:
         if inputs.coverage_complete
         else 0.5
     )
+    supporters = (
+        inputs.total_supporters
+        if inputs.total_supporters is not None
+        else inputs.eligible_reporters + inputs.citizen_upvotes
+    )
     factors = {
         "S": clamp(
             inputs.severity_override if inputs.severity_override is not None else category.severity
         ),
         "A": clamp(age / category.target_hours),
-        "R": clamp(math.log(max(1, inputs.eligible_reporters)) / math.log(10)),
+        "R": clamp(math.log(max(1, supporters)) / math.log(10)),
         "L": location,
         "U": clamp(inputs.urgency_override if inputs.urgency_override is not None else 0.5),
     }
@@ -55,11 +58,16 @@ def score(inputs: ScoreInputs, policy: Policy) -> Score:
     if zone_weight > 1.0:
         flags.append(f"traffic_heavy_zone_boost_{int(round((zone_weight - 1.0) * 100))}_pct")
     base_sum = sum(contributions.values())
-    upvote_boost = min(UPVOTE_BOOST_CAP, inputs.citizen_upvotes * UPVOTE_POINT_VALUE)
-    if upvote_boost:
-        factors["citizen_upvotes"] = upvote_boost / UPVOTE_BOOST_CAP
-        contributions["citizen_upvotes"] = upvote_boost
-    total = round(min(100.0, max(0.0, base_sum * zone_weight + upvote_boost)), 2)
+    pre_rep_total = base_sum * zone_weight
+    rep_mult = priority_multiplier(inputs.reporter_reputation)
+    if inputs.reporter_reputation is not None and inputs.reporter_reputation < GOOD_STANDING_MIN:
+        flags.append("low_reporter_reputation")
+    if rep_mult < 1.0 and inputs.reporter_reputation is not None:
+        factors["reporter_reputation"] = round(
+            clamp(inputs.reporter_reputation / MAX_REPUTATION), 4
+        )
+        contributions["reporter_reputation"] = round(pre_rep_total * rep_mult - pre_rep_total, 2)
+    total = round(min(100.0, max(0.0, pre_rep_total * rep_mult)), 2)
     return Score(
         score=total,
         band="critical"
