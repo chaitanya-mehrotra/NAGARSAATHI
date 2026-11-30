@@ -268,7 +268,8 @@ def phone_sign_in(body: PhoneAuthRequest, request: Request) -> AuthResponse:
         if user:
             if not user["active"]:
                 raise HTTPException(403, "Account has been deactivated. Contact administration.")
-            if user["user_role"] != "citizen":
+            # Citizens and field workers sign in by phone; office staff use Google.
+            if user["user_role"] not in {"citizen", "operator"}:
                 raise HTTPException(403, "Staff accounts cannot sign in with phone OTP")
             user_id = user["id"]
             user_role = user["user_role"]
@@ -503,7 +504,10 @@ def google_sign_in(body: GoogleAuthRequest, request: Request) -> AuthResponse:
 
 
 class DemoLoginRequest(BaseModel):
-    account_type: str = Field(default="admin", description="'admin' for platform administrator, 'citizen' for citizen")
+    account_type: str = Field(
+        default="admin",
+        description="'admin' for platform administrator, 'worker' for a field worker, 'citizen' for citizen",
+    )
 
 
 class StandardLoginRequest(BaseModel):
@@ -517,10 +521,13 @@ def demo_login(body: DemoLoginRequest, request: Request) -> AuthResponse:
     """One-click demo authentication; exists only when APP_MODE is demo/test."""
     if not demo_enabled(request):
         raise HTTPException(404, "Not found")
-    is_admin = body.account_type.lower() in {"admin", "nigam", "reviewer"}
-    email = "admin@nagarsaathi.gov.in" if is_admin else "citizen@gmail.com"
-    name = "Nagar Saathi Administrator" if is_admin else "Citizen Saathi"
-    role = "admin" if is_admin else "citizen"
+    kind = body.account_type.lower()
+    if kind in {"admin", "nigam", "reviewer"}:
+        email, name, role = "admin@nagarsaathi.gov.in", "Nagar Saathi Administrator", "admin"
+    elif kind in {"worker", "operator"}:
+        email, name, role = "worker@nagarsaathi.gov.in", "Field Worker Saathi", "operator"
+    else:
+        email, name, role = "citizen@gmail.com", "Citizen Saathi", "citizen"
     auth_sub = f"demo:{role}"
 
     with request.app.state.engine.begin() as connection:

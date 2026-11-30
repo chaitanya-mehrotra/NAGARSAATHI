@@ -1,6 +1,7 @@
 from unittest.mock import patch
 from uuid import uuid4
 
+from app.domain.checklists import checklist_for
 from test_intake import auth, upload
 from test_issues import ADMIN, accepted, choose, image, issue
 from test_issues import issue_api as issue_api
@@ -27,18 +28,22 @@ def assigned(api):
     return report, response.json()
 
 
-def act(client, current, action, who="demo-operator", media=None):
-    return client.post(
-        f"/api/v1/work/{current['id']}",
-        headers=auth(who),
-        json={
-            "request_id": str(uuid4()),
-            "expected_version": current["row_version"],
-            "action": action,
-            "reason": "Inspected work lifecycle evidence",
-            "media_ids": [media] if media else [],
-        },
-    )
+def full_checklist(category="pothole"):
+    return {item["code"]: True for item in checklist_for(category)}
+
+
+def act(client, current, action, who="demo-operator", media=None, **extra):
+    payload = {
+        "request_id": str(uuid4()),
+        "expected_version": current["row_version"],
+        "action": action,
+        "reason": "Inspected work lifecycle evidence",
+        "media_ids": [media] if media else [],
+    }
+    if action == "submit_repair":
+        payload["checklist"] = full_checklist(current.get("category", "pothole"))
+    payload.update(extra)
+    return client.post(f"/api/v1/work/{current['id']}", headers=auth(who), json=payload)
 
 
 def test_complete_verified_repair_archive_reopen_and_shared_status(issue_api):

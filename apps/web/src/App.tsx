@@ -32,6 +32,7 @@ import {
   BarChart3,
   PanelLeftClose,
   PanelLeftOpen,
+  HardHat,
 } from "lucide-react";
 import ComplaintMap, { MapRow } from "./components/ComplaintMap";
 import { IssueCounts, GroupingControls } from "./components/Grouping";
@@ -42,6 +43,8 @@ import { AccountMenu } from "./components/AccountMenu";
 import { PhoneOtpFlow } from "./components/PhoneOtpFlow";
 import { cardTitle, relativeDay, shortReference } from "./components/cardText";
 import { AuditLog } from "./components/AuditLog";
+import { FieldWork } from "./components/FieldWork";
+import { Workers } from "./components/Workers";
 import { ReportHistory } from "./components/History";
 import {
   identity,
@@ -110,6 +113,7 @@ const pagePaths: Record<string, string> = {
   "My Reports": "/my-reports",
   "Audit Log": "/audit",
   Reports: "/reports",
+  Workers: "/workers",
 };
 
 const fresh = () => ({
@@ -246,7 +250,7 @@ export function App() {
   const [user, setUser] = useState<StoredUser | null>(getStoredUser);
   const isAdmin = user?.role === "admin";
   const isNigam = user?.role === "nigam" || isAdmin;
-  const navItems: [string, any][] = isAdmin ? [...nav, ["Reports", BarChart3], ["Audit Log", ScrollText]] : nav;
+  const navItems: [string, any][] = isAdmin ? [...nav, ["Reports", BarChart3], ["Workers", HardHat], ["Audit Log", ScrollText]] : nav;
   const [authModal, setAuthModal] = useState<boolean>(false);
   const [authTab, setAuthTab] = useState<"phone" | "login" | "demo">("phone");
   const [linkPhoneModal, setLinkPhoneModal] = useState<boolean>(false);
@@ -1077,6 +1081,8 @@ export function App() {
         <main>
           {page === "Reports" ? (
             isAdmin ? <Reports /> : <p role="alert">{t("audit.denied")}</p>
+          ) : page === "Workers" ? (
+            isAdmin ? <Workers /> : <p role="alert">{t("audit.denied")}</p>
           ) : page === "Audit Log" ? (
             isAdmin ? (
               <AuditLog onOpenReport={(id) => openDetails({ id })} />
@@ -2307,6 +2313,18 @@ export function App() {
                     </button>
                   </div>
                 </section>
+
+                {detail.work && (
+                  <FieldWork
+                    work={detail.work}
+                    onChanged={() => {
+                      request(`/api/v1/complaints/${detail.id}`)
+                        .then((full) => setDetail((d: any) => (d?.id === detail.id ? { ...d, ...full } : d)))
+                        .catch(() => {});
+                      reload();
+                    }}
+                  />
+                )}
 
                 {detail.duplicate_count > 0 && (
                   <section className="drawer-panel">

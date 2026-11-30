@@ -2215,3 +2215,66 @@ textarea,
 }
 .reputation-delta.pos { color: #1f5a3c; }
 .reputation-delta.neg { color: var(--critical); }
+
+/* Field work panel (admin drawer) and Field Workers page */
+.field-work .evidence {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--nigam-soft);
+}
+.field-work .evidence h4 {
+  margin: 0;
+  font-size: 14px;
+}
+.evidence-photos {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+.evidence-photo {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: cover;
+  border-radius: 8px;
+  background: var(--concrete);
+}
+.evidence-photo.loading {
+  animation: evidence-pulse 1.2s ease-in-out infinite;
+}
+@keyframes evidence-pulse {
+  50% {
+    opacity: 0.5;
+  }
+}
+.evidence-checklist {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 13px;
+  text-transform: capitalize;
+}
+.evidence-checklist .ok {
+  color: var(--resolved);
+}
+.evidence-checklist .no {
+  color: var(--critical);
+}
+.evidence-far {
+  color: var(--critical);
+  font-weight: 600;
+}
+.field-hint {
+  margin: 0;
+  font-size: 13px;
+}
+.inactive-row td {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+.inactive-row td:last-child {
+  text-decoration: none;
+}

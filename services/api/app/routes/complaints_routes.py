@@ -512,6 +512,28 @@ def get_complaint_detail(report_id: UUID, request: Request, actor: CurrentActor)
         out["priority_score"] = priority_score
         out["priority_band"] = priority_band
         out["priority_breakdown"] = priority_breakdown
+        out["work"] = None
+        if detail.issue_id is not None and viewer_is_staff:
+            from app.routes.work import repair_records
+
+            issue_row = connection.execute(
+                text("""
+                    SELECT i.row_version, i.status, i.assigned_operator_id, i.assigned_team,
+                           u.display_name AS operator_name
+                    FROM issues i LEFT JOIN users u ON u.id = i.assigned_operator_id
+                    WHERE i.id = :id
+                """),
+                {"id": detail.issue_id},
+            ).mappings().one()
+            out["work"] = {
+                "issue_id": str(detail.issue_id),
+                "issue_version": issue_row["row_version"],
+                "issue_status": issue_row["status"],
+                "assigned_operator_id": issue_row["assigned_operator_id"],
+                "assigned_operator_name": issue_row["operator_name"],
+                "assigned_team": issue_row["assigned_team"],
+                "repairs": repair_records(connection, detail.issue_id),
+            }
         return out
 
 

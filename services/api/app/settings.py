@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     cors_origins: Annotated[list[str], NoDecode] = [
         "http://localhost:5173",
         "http://127.0.0.1:5173",
+        # The citizen and worker mobile app: Vite dev server and the Capacitor Android shell.
+        "http://localhost:5175",
+        "http://127.0.0.1:5175",
+        "https://localhost",
+        "capacitor://localhost",
     ]
     jwt_secret: str = DEFAULT_JWT_SECRET
     google_client_id: str = ""

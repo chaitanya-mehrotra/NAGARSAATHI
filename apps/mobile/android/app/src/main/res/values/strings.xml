@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">NagarSaathi</string>
+    <string name="title_activity_main">NagarSaathi</string>
+    <string name="package_name">in.nagarsaathi.app</string>
+    <string name="custom_url_scheme">in.nagarsaathi.app</string>
+</resources>

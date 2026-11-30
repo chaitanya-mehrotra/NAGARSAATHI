@@ -29,6 +29,7 @@ from app.routes.priority import router as priority_router
 from app.routes.reviews import router as reviews_router
 from app.routes.staff_queue import router as staff_queue_router
 from app.routes.work import router as work_router
+from app.routes.workers_routes import router as workers_router
 from app.schemas import ErrorResponse, HealthResponse, PublicConfig
 from app.settings import Settings
 
@@ -69,11 +70,12 @@ def create_app(
     application.include_router(priority_router)
     application.include_router(staff_queue_router)
     application.include_router(work_router)
+    application.include_router(workers_router)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=current.cors_origins or ["*"],
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
         expose_headers=["X-Request-ID"],
     )

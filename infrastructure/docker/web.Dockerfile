@@ -6,13 +6,16 @@ WORKDIR /app
 # Copy root workspace and package manifests
 COPY package.json package-lock.json* ./
 COPY packages/contracts/package.json ./packages/contracts/
+COPY packages/shared/package.json ./packages/shared/
 COPY apps/web/package.json ./apps/web/
+COPY apps/mobile/package.json ./apps/mobile/
 
 # Install dependencies
 RUN npm ci || npm install
 
 # Copy contract source & build contracts
 COPY packages/contracts/ ./packages/contracts/
+COPY packages/shared/ ./packages/shared/
 
 # Copy web source and config
 COPY apps/web/ ./apps/web/

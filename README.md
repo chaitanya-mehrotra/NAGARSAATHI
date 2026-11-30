@@ -84,3 +84,4 @@ Detailed implementation milestones and architectural records are maintained in:
 - [`docs/PERSISTENCE_POLICY.md`](docs/PERSISTENCE_POLICY.md): Data preservation and volume retention policy.
 - [`docs/RUN_LOCALLY.md`](docs/RUN_LOCALLY.md): Running and testing without Docker for the app.
 - [`docs/GOOGLE_SIGN_IN.md`](docs/GOOGLE_SIGN_IN.md): Setting up Google sign-in.
+- [`docs/MOBILE_APP.md`](docs/MOBILE_APP.md): The citizen and field worker Android app: running, testing and building the APK.

@@ -4,7 +4,9 @@
   "private": true,
   "workspaces": [
     "apps/web",
-    "packages/contracts"
+    "apps/mobile",
+    "packages/contracts",
+    "packages/shared"
   ],
   "scripts": {
     "dev": "npm run dev --workspace @nagarsaathi/web",
@@ -14,7 +16,11 @@
     "test:e2e": "playwright test",
     "format": "prettier --write apps/web packages/contracts config fixtures docs README.md compose.yaml package.json",
     "format:check": "prettier --check apps/web packages/contracts config fixtures docs README.md compose.yaml package.json",
-    "contracts": "openapi-typescript packages/contracts/openapi.json -o packages/contracts/src/api.d.ts"
+    "contracts": "openapi-typescript packages/contracts/openapi.json -o packages/contracts/src/api.d.ts",
+    "dev:mobile": "npm run dev --workspace @nagarsaathi/mobile",
+    "build:mobile": "npm run build --workspace @nagarsaathi/mobile",
+    "test:mobile": "npm run test --workspace @nagarsaathi/mobile",
+    "typecheck:mobile": "npm run typecheck --workspace @nagarsaathi/mobile"
   },
   "devDependencies": {
     "@playwright/test": "^1.63.0",
