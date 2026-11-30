@@ -1,13 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
+import { setSession } from "../src/services";
 
-function reply(data: unknown) {
+function reply(data: unknown, status = 200) {
   return {
-    ok: true,
-    status: 200,
+    ok: status < 400,
+    status,
     headers: new Headers({ "content-type": "application/json" }),
     json: async () => data,
     text: async () => JSON.stringify(data),
@@ -26,13 +27,13 @@ function stubApi(routes: Record<string, unknown>) {
   );
 }
 
-function renderApp() {
+function renderApp(path = "/") {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  render(
+  return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter>
+      <MemoryRouter initialEntries={[path]}>
         <App />
       </MemoryRouter>
     </QueryClientProvider>,
@@ -42,6 +43,67 @@ function renderApp() {
 afterEach(() => {
   vi.unstubAllGlobals();
   localStorage.clear();
+});
+
+describe("complaint photo check", () => {
+  it("blocks a marked AI photo before submission and uses the replacement upload", async () => {
+    setSession("citizen-token", {
+      id: "citizen",
+      name: "Citizen",
+      email: "citizen@example.com",
+      role: "citizen",
+    });
+    const NativeURL = URL;
+    class PreviewURL extends NativeURL {
+      static createObjectURL = vi.fn(() => "blob:photo-preview");
+      static revokeObjectURL = vi.fn();
+    }
+    vi.stubGlobal("URL", PreviewURL);
+    const receipt = { id: "real-photo", state: "ready", expires_at: "2099-01-01T00:00:00Z" };
+    let finishCheck: () => void;
+    const aiCheck = new Promise<ReturnType<typeof reply>>((resolve) => {
+      finishCheck = () => resolve(reply({ code: "ai_generated_photo" }, 422));
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/api/v1/uploads") {
+        return (init?.body as File).name === "ai.png"
+          ? aiCheck
+          : reply({ ...receipt, state: "uploaded" }, 201);
+      }
+      if (path === "/api/v1/uploads/real-photo/complete") return reply(receipt);
+      if (path === "/api/v1/reports") return reply({ public_reference: "TEST-REPORT" }, 201);
+      return reply({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { container } = renderApp("/report");
+    fireEvent.change(screen.getByRole("textbox", { name: /Description/ }), {
+      target: { value: "Pothole at the junction" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    const picker = container.querySelector('input[type="file"]')!;
+    const choose = (name: string) => fireEvent.change(picker, {
+      target: { files: [new File(["test"], name, { type: "image/png" })] },
+    });
+
+    choose("ai.png");
+    expect(screen.getByRole("status")).toHaveTextContent(/Checking the photo/);
+    expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+    finishCheck!();
+    expect(await screen.findByText(/This photo appears to be AI-generated/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+    expect(fetchMock.mock.calls.some(([url]) => url === "/api/v1/reports")).toBe(false);
+
+    choose("real.png");
+    await screen.findByText(/Photo uploaded/);
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    fireEvent.click(screen.getByRole("button", { name: "Submit Complaint" }));
+    await waitFor(() => {
+      const submit = fetchMock.mock.calls.find(([url]) => url === "/api/v1/reports");
+      expect(JSON.parse(submit?.[1]?.body as string)).toMatchObject({ media_ids: ["real-photo"] });
+    });
+  });
 });
 
 describe("dashboard", () => {

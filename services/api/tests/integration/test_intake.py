@@ -72,6 +72,47 @@ def submit(client, payload, subject="demo-citizen", key=None):
     )
 
 
+@pytest.mark.parametrize("source", ["credentials", "classifier"])
+def test_ai_generated_photo_is_rejected_before_creating_a_report(api, monkeypatch, source):
+    client, engine, settings = api
+    content = photo_bytes()
+    headers = {**auth(), "Content-Type": "image/png"}
+    # Simulate a ready upload received before the AI check was enforced.
+    existing = upload(client, content=content)
+    with engine.connect() as connection:
+        counts_sql = text(
+            "SELECT (SELECT count(*) FROM media), "
+            "(SELECT count(*) FROM reports), (SELECT count(*) FROM jobs)"
+        )
+        before = connection.execute(counts_sql).one()
+
+    def check_origin(original, mime):
+        assert original == content and mime == "image/png"
+        return "ai_generated"
+
+    def classify(original):
+        assert original == content
+        return True
+
+    if source == "credentials":
+        monkeypatch.setattr("app.intake.check_photo_origin", check_origin)
+    else:
+        monkeypatch.setattr("app.intake.looks_ai_generated", classify)
+    rejected = client.post("/api/v1/uploads", content=content, headers=headers)
+    assert rejected.status_code == 422
+    assert rejected.json()["code"] == "ai_generated_photo"
+    assert "AI-generated" in rejected.json()["message"]
+    assert (
+        client.post("/api/v1/uploads?purpose=repair", content=content, headers=headers).status_code
+        == 403
+    )
+    report = submit(client, body(existing))
+    assert report.status_code == 422 and report.json()["code"] == "ai_generated_photo"
+    with engine.connect() as connection:
+        assert connection.execute(counts_sql).one() == before
+    assert len(list(settings.storage_root.glob("*/original"))) == 1
+
+
 def test_submit_survives_api_restart_and_private_media(api):
     client, engine, settings = api
     media_id = upload(client)

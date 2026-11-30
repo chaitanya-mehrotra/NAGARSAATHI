@@ -6,7 +6,7 @@ from pydantic import Field, model_validator
 
 from app.domain.enums import ReportState, Role
 from app.domain.geography import IssuePoint
-from app.schemas import Contract
+from app.schemas import Contract, PhotoOrigin
 
 
 class RoleGrant(Contract):
@@ -76,6 +76,7 @@ class MediaSummary(Contract):
     byte_size: int
     sha256: str
     content_url: str
+    photo_origin: PhotoOrigin | None = None
 
 
 class ReportDetail(Contract):

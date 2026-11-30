@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from "react";
 import { useLocation, useNavigate } from "react-router";
+import type { components } from "@nagarsaathi/contracts";
 import {
   LayoutDashboard,
   Map as MapIcon,
@@ -35,6 +36,7 @@ import {
 import ComplaintMap, { MapRow } from "./components/ComplaintMap";
 import { IssueCounts, GroupingControls } from "./components/Grouping";
 import { Splash } from "./components/Splash";
+import { PhotoOriginNote } from "./components/PhotoOriginNote";
 import { Reports } from "./components/Reports";
 import { AccountMenu } from "./components/AccountMenu";
 import { PhoneOtpFlow } from "./components/PhoneOtpFlow";
@@ -44,6 +46,7 @@ import { ReportHistory } from "./components/History";
 import {
   identity,
   request,
+  RequestError,
   loginWithGoogle,
   loginWithDemo,
   getAuthOptions,
@@ -60,6 +63,7 @@ import {
   YoloAnalysisResult,
   PriorityBreakdown,
 } from "./services";
+import type { UploadReceipt } from "./api/client";
 import { CountUp } from "./motion";
 import { useI18n } from "./i18n";
 import { nearbyLandmark } from "./geocode";
@@ -113,6 +117,7 @@ const fresh = () => ({
   seriousness: "standard" as "critical_hazard" | "standard" | "minor",
   description: "",
   file: null as File | null,
+  fileOwner: null as string | null,
   latitude: 12.9172,
   longitude: 77.6228,
   landmark: "",
@@ -280,6 +285,11 @@ export function App() {
   const [formError, setFormError] = useState<string>("");
   const [saving, setSaving] = useState<boolean>(false);
   const [preview, setPreview] = useState<string>("");
+  const [photoCheck, setPhotoCheck] = useState<{
+    file: File;
+    userId: string;
+    result: { receipt: UploadReceipt } | { error: unknown };
+  } | null>(null);
   const [success, setSuccess] = useState<any | null>(null);
   const [landmarkLookup, setLandmarkLookup] = useState<"idle" | "looking" | "found" | "failed">("idle");
   const [suggestedLandmark, setSuggestedLandmark] = useState("");
@@ -450,6 +460,13 @@ export function App() {
 
   // A different account (or none) must not see the previous one's list, drawer or draft report.
   const sessionKey = user?.id ?? null;
+  const selectedFile = form.fileOwner === sessionKey ? form.file : null;
+  const photoResult =
+    photoCheck?.file === selectedFile && photoCheck.userId === sessionKey
+      ? photoCheck.result
+      : null;
+  const readyPhoto = photoResult && "receipt" in photoResult ? photoResult.receipt : null;
+  const photoError = photoResult && "error" in photoResult ? photoResult.error : null;
   const firstSession = useRef(true);
   useEffect(() => {
     if (firstSession.current) {
@@ -470,6 +487,37 @@ export function App() {
     setSuccess(null);
     setFormError("");
   }, [sessionKey]);
+
+  useEffect(() => {
+    setPhotoCheck(null);
+    if (!selectedFile || !sessionKey) return;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const file = selectedFile;
+    const userId = sessionKey;
+
+    async function checkPhoto() {
+      try {
+        const upload: UploadReceipt = await request("/api/v1/uploads", {
+          method: "POST",
+          headers: { "Content-Type": file.type },
+          body: file,
+          signal,
+        });
+        if (signal.aborted) return;
+        const receipt: UploadReceipt = await request(`/api/v1/uploads/${upload.id}/complete`, {
+          method: "POST",
+          signal,
+        });
+        if (!signal.aborted) setPhotoCheck({ file, userId, result: { receipt } });
+      } catch (error) {
+        if (!signal.aborted) setPhotoCheck({ file, userId, result: { error } });
+      }
+    }
+
+    void checkPhoto();
+    return () => controller.abort();
+  }, [selectedFile, sessionKey]);
 
   // Escape closes the top-most dialog.
   useEffect(() => {
@@ -607,18 +655,36 @@ export function App() {
   }
 
   // File selection
+  function openPhotoPicker() {
+    if (!user) {
+      setAuthModal(true);
+      notify(t("photo.signIn"));
+      return;
+    }
+    fileInput.current?.click();
+  }
+
   function chooseFile(file: File) {
-    if (file.size > 15 * 1024 * 1024) {
+    if (!user) {
+      openPhotoPicker();
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
       setFormError(t("err.photoSize"));
       return;
     }
-    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+    if (!["image/jpeg", "image/png"].includes(file.type)) {
       setFormError(t("err.photoType"));
       return;
     }
     setFormError("");
-    // Photo verification runs on the server after submission; the browser never fakes a verdict.
-    setForm((f) => ({ ...f, file, analysis: null }));
+    setForm((f) => ({ ...f, file, fileOwner: user.id, analysis: null }));
+  }
+
+  function resetPhoto(message: string) {
+    setForm((f) => ({ ...f, file: null, fileOwner: null, analysis: null }));
+    setFormError(message);
+    setStep(2);
   }
 
   // Wizard step navigation
@@ -635,6 +701,7 @@ export function App() {
         setFormError(t("err.photo"));
         return;
       }
+      if (!readyPhoto) return;
       if (!form.latitude || !form.longitude) {
         setFormError(t("err.pin"));
         return;
@@ -657,20 +724,15 @@ export function App() {
       notify(t("toast.signInFirst"));
       return;
     }
+    if (saving || !readyPhoto) return;
+    if (Date.parse(readyPhoto.expires_at) <= Date.now()) {
+      resetPhoto(t("err.photoExpired"));
+      return;
+    }
     setSaving(true);
     setFormError("");
 
     try {
-      // 1. Upload photo
-      const uploadRes = await request("/api/v1/uploads", {
-        method: "POST",
-        headers: { "Content-Type": form.file!.type },
-        body: form.file,
-      });
-      // The server must verify and mark the upload ready before a report can use it.
-      await request(`/api/v1/uploads/${uploadRes.id}/complete`, { method: "POST" });
-
-      // 2. Submit report
       const idempotencyKey = crypto.randomUUID();
       const reportRes = await request("/api/v1/reports", {
         method: "POST",
@@ -681,7 +743,7 @@ export function App() {
         body: JSON.stringify({
           description: form.description,
           claimed_category: form.issue_type,
-          media_ids: [uploadRes.id],
+          media_ids: [readyPhoto.id],
           location: {
             longitude: form.longitude,
             latitude: form.latitude,
@@ -700,8 +762,14 @@ export function App() {
       setLandmarkLookup("idle");
       setSuggestedLandmark("");
       reload();
-    } catch (err: any) {
-      setFormError(err.message || t("err.submit"));
+    } catch (err) {
+      if (err instanceof RequestError && err.code === "ai_generated_photo") {
+        resetPhoto(t("photo.aiBlocked"));
+      } else if (err instanceof RequestError && err.status === 410) {
+        resetPhoto(t("err.photoExpired"));
+      } else {
+        setFormError(err instanceof Error ? err.message : t("err.submit"));
+      }
     } finally {
       setSaving(false);
     }
@@ -1233,10 +1301,12 @@ export function App() {
                           ref={fileInput}
                           hidden
                           type="file"
-                          accept="image/jpeg,image/png,image/webp"
-                          onChange={(e) =>
-                            e.target.files?.[0] && chooseFile(e.target.files[0])
-                          }
+                          accept="image/jpeg,image/png"
+                          onChange={(e) => {
+                            const file = e.currentTarget.files?.[0];
+                            e.currentTarget.value = "";
+                            if (file) chooseFile(file);
+                          }}
                         />
 
                         {preview ? (
@@ -1246,14 +1316,14 @@ export function App() {
                               <button
                                 type="button"
                                 className="secondary"
-                                onClick={() => fileInput.current?.click()}
+                                onClick={openPhotoPicker}
                               >
                                 {t("photo.replace")}
                               </button>
                               <button
                                 type="button"
                                 className="text-button"
-                                onClick={() => setForm({ ...form, file: null, analysis: null })}
+                                onClick={() => resetPhoto("")}
                               >
                                 {t("photo.remove")}
                               </button>
@@ -1263,7 +1333,7 @@ export function App() {
                           <button
                             type="button"
                             className="upload-zone"
-                            onClick={() => fileInput.current?.click()}
+                            onClick={openPhotoPicker}
                             onDragOver={(e) => e.preventDefault()}
                             onDrop={(e) => {
                               e.preventDefault();
@@ -1278,11 +1348,19 @@ export function App() {
                           </button>
                         )}
 
-                        {form.file && (
-                          <p style={{ marginTop: "12px", fontSize: "12px", color: "var(--muted)" }}>
-                            {t("photo.check")}
+                        {photoResult && "error" in photoResult ? (
+                          <p className="error-box" role="alert">
+                            {photoError instanceof RequestError && photoError.code === "ai_generated_photo"
+                              ? t("photo.aiBlocked")
+                              : photoError instanceof Error
+                                ? photoError.message
+                                : t("err.photoCheck")}
                           </p>
-                        )}
+                        ) : form.file ? (
+                          <p role="status" className="muted">
+                            {t(readyPhoto ? "photo.checked" : "photo.checking")}
+                          </p>
+                        ) : null}
 
                         <div className="location-heading">
                           <label className="field-label">{t("loc.label")} *</label>
@@ -1499,14 +1577,19 @@ export function App() {
                       </button>
 
                       {step < 3 ? (
-                        <button type="button" className="primary" onClick={nextStep}>
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={saving || (step === 2 && Boolean(form.file) && !readyPhoto)}
+                          onClick={nextStep}
+                        >
                           {t("form.continue")} <ArrowRight size={17} />
                         </button>
                       ) : (
                         <button
                           type="button"
                           className="primary"
-                          disabled={saving}
+                          disabled={saving || !readyPhoto}
                           onClick={submitComplaint}
                         >
                           {saving ? (
@@ -2064,7 +2147,18 @@ export function App() {
               </div>
             )}
 
-            {detail.photo_url && (
+            {isNigam && detail.media?.length ? (
+              detail.media.map((media: components["schemas"]["MediaSummary"]) => (
+                <div key={media.id}>
+                  <AuthImage
+                    className="detail-photo"
+                    src={reportPhotoUrl(media.content_url)}
+                    alt={t("drawer.evidence")}
+                  />
+                  <PhotoOriginNote origin={media.photo_origin} />
+                </div>
+              ))
+            ) : detail.photo_url && (
               <AuthImage
                 className="detail-photo"
                 src={reportPhotoUrl(detail.photo_url)}

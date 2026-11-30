@@ -21,15 +21,22 @@ def test_fresh_migration_and_upgrade_preserve_data() -> None:
         with engine.connect() as connection:
             assert (
                 connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-                == "0014"
+                == "0019"
             )
             assert connection.exec_driver_sql("SELECT id FROM users").scalar_one() == user
-        migrate(engine, "0000", "downgrade")
+            results = connection.exec_driver_sql("SELECT photo_origin FROM validation_results")
+            assert results.first() is None
+        # Greater Bengaluru deliberately prevents a full downgrade after activation.
+        migrate(engine, "0018", "downgrade")
         with engine.connect() as connection:
-            assert connection.exec_driver_sql("SELECT to_regclass('users')").scalar_one() is None
+            assert not connection.exec_driver_sql(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+                "WHERE table_name='validation_results' AND column_name='photo_origin')"
+            ).scalar_one()
+            assert connection.exec_driver_sql("SELECT id FROM users").scalar_one() == user
         migrate(engine, "head")
         with engine.connect() as connection:
-            assert connection.exec_driver_sql("SELECT count(*) FROM users").scalar_one() == 0
+            assert connection.exec_driver_sql("SELECT count(*) FROM users").scalar_one() == 1
 
 
 @pytest.mark.parametrize(

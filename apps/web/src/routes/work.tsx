@@ -79,7 +79,7 @@ export function WorkPanel({ id }: { id: string }) {
       let photo = media;
       if (action === "submit_repair" && !photo) {
         if (!file) throw new Error("Choose a repair photo");
-        const uploaded = await api<UploadReceipt>("/api/v1/uploads", token, {
+        const uploaded = await api<UploadReceipt>("/api/v1/uploads?purpose=repair", token, {
           method: "POST",
           headers: { "Content-Type": file.type },
           body: file,

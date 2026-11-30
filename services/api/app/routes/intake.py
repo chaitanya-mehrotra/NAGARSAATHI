@@ -1,5 +1,5 @@
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
@@ -9,8 +9,15 @@ from sqlalchemy import text
 from app.adapters.local_media import decode_photo
 from app.auth import load_actor
 from app.domain.enums import Role
-from app.intake import report_detail, submit_report, upload_receipt, verify_stored_media
+from app.intake import (
+    report_detail,
+    require_report_photo,
+    submit_report,
+    upload_receipt,
+    verify_stored_media,
+)
 from app.intake_schemas import Actor, ReportDetail, ReportPage, ReportSubmission, UploadReceipt
+from app.schemas import ErrorResponse
 
 router = APIRouter(prefix="/api/v1")
 bearer = HTTPBearer(auto_error=False)
@@ -44,6 +51,7 @@ def me(actor: CurrentActor) -> Actor:
     "/uploads",
     response_model=UploadReceipt,
     status_code=201,
+    responses={422: {"model": ErrorResponse, "description": "AI-generated photo or invalid input"}},
     openapi_extra={
         "requestBody": {
             "required": True,
@@ -54,9 +62,12 @@ def me(actor: CurrentActor) -> Actor:
         }
     },
 )
-async def upload(request: Request, actor: CurrentActor) -> UploadReceipt:
-    if not (actor.has_role(Role.CITIZEN) or actor.has_role(Role.OPERATOR)):
-        raise HTTPException(403, "Citizen or operator permission required")
+async def upload(
+    request: Request, actor: CurrentActor, purpose: Literal["report", "repair"] = "report"
+) -> UploadReceipt:
+    required_role = Role.OPERATOR if purpose == "repair" else Role.CITIZEN
+    if not actor.has_role(required_role):
+        raise HTTPException(403, f"{required_role.value.capitalize()} permission is required")
     settings = request.app.state.settings
     declared = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if declared not in {"image/jpeg", "image/png"}:
@@ -69,12 +80,18 @@ async def upload(request: Request, actor: CurrentActor) -> UploadReceipt:
     # Decode and local filesystem/SQL work outside the async event loop.
     from starlette.concurrency import run_in_threadpool
 
-    return await run_in_threadpool(persist_upload, request, actor, bytes(content), declared)
+    return await run_in_threadpool(
+        persist_upload, request, actor, bytes(content), declared, purpose
+    )
 
 
-def persist_upload(request: Request, actor: Actor, content: bytes, mime: str) -> UploadReceipt:
+def persist_upload(
+    request: Request, actor: Actor, content: bytes, mime: str, purpose: Literal["report", "repair"]
+) -> UploadReceipt:
     settings = request.app.state.settings
     photo = decode_photo(content, mime, settings)
+    if purpose == "report":
+        require_report_photo(content, photo.mime)
     media_id = uuid4()
     original_key, display_key = f"{media_id.hex}/original", f"{media_id.hex}/display.jpg"
     storage = request.app.state.media_storage
@@ -154,7 +171,12 @@ def complete(media_id: UUID, request: Request, actor: CurrentActor) -> UploadRec
         return upload_receipt(updated)
 
 
-@router.post("/reports", response_model=ReportDetail, status_code=201)
+@router.post(
+    "/reports",
+    response_model=ReportDetail,
+    status_code=201,
+    responses={422: {"model": ErrorResponse, "description": "AI-generated photo or invalid input"}},
+)
 def submit(
     body: ReportSubmission,
     request: Request,
