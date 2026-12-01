@@ -3,27 +3,32 @@
 import json
 from datetime import date, datetime
 from typing import Annotated, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 
 from app.bengaluru_coverage import VERSION as BENGALURU_BOUNDARY_VERSION
+from app.domain.assignment import auto_assign_issue, ensure_demo_workers
 from app.domain.enums import Role
 from app.domain.report_status import (
     DISPLAY_STATUS_SQL,
-    ISSUE_REVIEW_STATUSES,
     REPORT_REVIEW_STATUSES,
     REPORT_WITH_ISSUE_SQL,
 )
-from app.domain.issues import event as issue_event
+from app.domain.issues import (
+    admit,
+    candidates,
+    link,
+    new_issue,
+    report_locked,
+)
 from app.domain.priority import (
     preview_report_priority,
     refresh as refresh_priority,
 )
 from app.domain.reputation import (
-    apply_issue_resolved,
     apply_report_rejection,
     apply_upvote_change,
     priority_multiplier,
@@ -31,6 +36,7 @@ from app.domain.reputation import (
 )
 from app.intake import report_detail
 from app.intake_schemas import Actor
+from app.review import ReviewDecision, decide as review_decide
 from app.routes.auth_routes import CurrentActor
 
 router = APIRouter(prefix="/api/v1", tags=["Complaints & Moderation"])
@@ -88,6 +94,65 @@ class ReviewUpdateRequest(BaseModel):
 class GroupReportRequest(BaseModel):
     issue_id: int | str | None = None
     reason: str = Field(min_length=1, max_length=1000)
+
+
+class ApproveComplaintRequest(BaseModel):
+    category: str | None = Field(default=None, max_length=64)
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class CitizenReviewRequest(BaseModel):
+    rating: int = Field(ge=1, le=5)
+    satisfied: bool = True
+    comment: str = Field(default="", max_length=1000)
+
+
+def _citizen_reviews_summary(
+    connection: Connection, issue_id: UUID, actor: Actor, has_repairs: bool
+) -> dict[str, Any]:
+    rows = (
+        connection.execute(
+            text("""
+                SELECT rv.id, rv.reviewer_id, rv.rating, rv.satisfied, rv.comment,
+                       rv.created_at, rv.updated_at, u.display_name AS reviewer_name
+                FROM repair_reviews rv
+                LEFT JOIN users u ON u.id = rv.reviewer_id
+                WHERE rv.issue_id = :issue_id
+                ORDER BY rv.updated_at DESC, rv.created_at DESC
+            """),
+            {"issue_id": issue_id},
+        )
+        .mappings()
+        .all()
+    )
+    items = []
+    my_review: dict[str, Any] | None = None
+    total_rating = 0
+    for r in rows:
+        is_mine = r["reviewer_id"] == actor.id
+        entry = {
+            "id": str(r["id"]),
+            "reviewer_name": r["reviewer_name"] or "Citizen",
+            "rating": int(r["rating"]),
+            "satisfied": bool(r["satisfied"]),
+            "comment": r["comment"] or "",
+            "created_at": r["created_at"].isoformat(),
+            "updated_at": r["updated_at"].isoformat(),
+            "is_mine": is_mine,
+        }
+        items.append(entry)
+        total_rating += int(r["rating"])
+        if is_mine:
+            my_review = entry
+    is_citizen = not any(g.role != Role.CITIZEN for g in actor.grants)
+    count = len(items)
+    return {
+        "average_rating": round(total_rating / count, 2) if count else None,
+        "count": count,
+        "can_review": is_citizen and has_repairs,
+        "my_review": my_review,
+        "items": items,
+    }
 
 
 @router.delete("/reports/{report_id}")
@@ -325,6 +390,13 @@ def list_complaints(
                 u.display_name as citizen_name,
                 u.reputation_points as reporter_reputation,
                 COALESCE(u.role, 'citizen') as reporter_role,
+                i.assigned_operator_id,
+                op.display_name as assigned_worker_name,
+                i.assigned_team,
+                i.status as issue_status,
+                COALESCE((SELECT COUNT(*) FROM resolution_records rr WHERE rr.issue_id = i.id), 0) as repair_count,
+                (SELECT round(AVG(rv.rating)::numeric, 2)::double precision FROM repair_reviews rv WHERE rv.issue_id = i.id) as review_avg,
+                COALESCE((SELECT COUNT(*) FROM repair_reviews rv WHERE rv.issue_id = i.id), 0) as review_count,
                 COALESCE(i.critical_override, false) as critical_override,
                 ps.score as priority_score,
                 votes.upvote_count, votes.upvoted, r.reporter_id = :viewer AS own_report,
@@ -347,6 +419,7 @@ def list_complaints(
             ) m ON true
             LEFT JOIN issue_report_links irl ON irl.report_id = r.id AND irl.active
             LEFT JOIN issues i ON i.id = irl.issue_id
+            LEFT JOIN users op ON op.id = i.assigned_operator_id
             LEFT JOIN priority_snapshots ps ON ps.id = i.current_priority_snapshot_id
             CROSS JOIN LATERAL (
                 SELECT {VOTE_SUMMARY_SQL} FROM complaint_upvotes v WHERE v.report_id = r.id
@@ -380,6 +453,9 @@ def list_complaints(
             item["is_suspicious"] = bool(item.get("is_suspicious", False))
             item["suspicious_reason"] = item.get("suspicious_reason")
             item["status_hint"] = status_hint(item.pop("report_state"), item.pop("raw_review_reason"))
+            item["assigned_operator_id"] = (
+                str(item["assigned_operator_id"]) if item.get("assigned_operator_id") else None
+            )
             item["photo_url"] = f"/api/v1/media/{item['media_id']}/content" if item.get("media_id") else None
             raw_score = item.get("priority_score")
             if raw_score is None:
@@ -415,20 +491,61 @@ def get_complaint_detail(report_id: UUID, request: Request, actor: CurrentActor)
     from app.domain.priority import view as priority_view
 
     with request.app.state.engine.connect() as connection:
-        detail = report_detail(connection, report_id, actor)
-        out = detail.model_dump()
-        out["id"] = str(detail.id)
-        out["issue_type"] = detail.claimed_category
+        row = connection.execute(
+            text("""
+                SELECT r.id, r.public_reference, r.reporter_id, r.area_id,
+                       r.claimed_category, r.description, r.received_at,
+                       r.is_suspicious, r.suspicious_reason, r.state,
+                       r.review_reason, r.address_text,
+                       ST_X(r.confirmed_point::geometry) AS lon,
+                       ST_Y(r.confirmed_point::geometry) AS lat,
+                       irl.issue_id
+                FROM reports r
+                LEFT JOIN issue_report_links irl ON irl.report_id = r.id AND irl.active
+                WHERE r.id = :id AND r.deleted_at IS NULL
+            """),
+            {"id": report_id},
+        ).mappings().one_or_none()
+        if row is None:
+            raise HTTPException(404, "Report not found")
+
+        if row["reporter_id"] == actor.id or actor.can_review(row["area_id"]):
+            detail = report_detail(connection, report_id, actor)
+            issue_id = detail.issue_id
+            out = detail.model_dump()
+            out["id"] = str(detail.id)
+            out["issue_type"] = detail.claimed_category
+            out["is_suspicious"] = detail.is_suspicious
+            out["suspicious_reason"] = detail.suspicious_reason
+            out["latitude"] = detail.location.latitude if detail.location else None
+            out["longitude"] = detail.location.longitude if detail.location else None
+            out["photo_url"] = f"/api/v1/media/{detail.media[0].id}/content" if detail.media else None
+            out["created_at"] = detail.received_at.isoformat()
+        else:
+            issue_id = row["issue_id"]
+            out = {
+                "id": str(row["id"]),
+                "public_reference": row["public_reference"],
+                "claimed_category": row["claimed_category"],
+                "issue_type": row["claimed_category"],
+                "description": row["description"],
+                "state": row["state"],
+                "address_text": row["address_text"],
+                "review_reason": row["review_reason"],
+                "is_suspicious": bool(row["is_suspicious"]),
+                "suspicious_reason": row["suspicious_reason"],
+                "latitude": float(row["lat"]) if row["lat"] is not None else None,
+                "longitude": float(row["lon"]) if row["lon"] is not None else None,
+                "created_at": row["received_at"].isoformat(),
+                "issue_id": str(issue_id) if issue_id else None,
+                "media": [],
+                "photo_url": None,
+            }
+
         out["status"] = connection.execute(
             text(f"SELECT {DISPLAY_STATUS_SQL} FROM {REPORT_WITH_ISSUE_SQL} WHERE r.id = :id"),
             {"id": report_id},
         ).scalar_one()
-        out["is_suspicious"] = detail.is_suspicious
-        out["suspicious_reason"] = detail.suspicious_reason
-        out["latitude"] = detail.location.latitude if detail.location else None
-        out["longitude"] = detail.location.longitude if detail.location else None
-        out["photo_url"] = f"/api/v1/media/{detail.media[0].id}/content" if detail.media else None
-        out["created_at"] = detail.received_at.isoformat()
         out.update(connection.execute(
             text(f"SELECT {VOTE_SUMMARY_SQL} FROM complaint_upvotes v WHERE v.report_id = :id"),
             {"id": report_id, "viewer": actor.id},
@@ -465,7 +582,7 @@ def get_complaint_detail(report_id: UUID, request: Request, actor: CurrentActor)
         priority_score: float | None = None
         priority_band: str | None = None
         priority_breakdown: dict[str, Any] | None = None
-        if detail.issue_id is not None:
+        if issue_id is not None:
             duplicate_count = int(
                 connection.execute(
                     text("""
@@ -476,10 +593,10 @@ def get_complaint_detail(report_id: UUID, request: Request, actor: CurrentActor)
                           AND dup_link.active
                           AND dup_r.deleted_at IS NULL
                     """),
-                    {"issue_id": detail.issue_id, "report_id": report_id},
+                    {"issue_id": issue_id, "report_id": report_id},
                 ).scalar_one()
             )
-            pv = priority_view(connection, detail.issue_id)
+            pv = priority_view(connection, issue_id)
         else:
             pv = preview_report_priority(connection, report_id)
 
@@ -512,6 +629,37 @@ def get_complaint_detail(report_id: UUID, request: Request, actor: CurrentActor)
         out["priority_score"] = priority_score
         out["priority_band"] = priority_band
         out["priority_breakdown"] = priority_breakdown
+        out["work"] = None
+        out["citizen_reviews"] = None
+        if issue_id is not None:
+            from app.routes.work import repair_records
+
+            issue_row = connection.execute(
+                text("""
+                    SELECT i.row_version, i.status, i.assigned_operator_id, i.assigned_team,
+                           u.display_name AS operator_name
+                    FROM issues i LEFT JOIN users u ON u.id = i.assigned_operator_id
+                    WHERE i.id = :id
+                """),
+                {"id": issue_id},
+            ).mappings().one()
+            repairs = repair_records(connection, issue_id)
+            out["work"] = {
+                "issue_id": str(issue_id),
+                "issue_version": issue_row["row_version"],
+                "issue_status": issue_row["status"],
+                "assigned_operator_id": (
+                    str(issue_row["assigned_operator_id"])
+                    if issue_row["assigned_operator_id"]
+                    else None
+                ),
+                "assigned_operator_name": issue_row["operator_name"],
+                "assigned_team": issue_row["assigned_team"],
+                "repairs": repairs,
+            }
+            out["citizen_reviews"] = _citizen_reviews_summary(
+                connection, issue_id, actor, has_repairs=bool(repairs)
+            )
         return out
 
 
@@ -563,6 +711,165 @@ def set_complaint_upvote(
         ).mappings().one())
 
 
+@router.post("/complaints/{report_id}/approve")
+@compat_router.post("/complaints/{report_id}/approve")
+def approve_and_assign_complaint(
+    report_id: UUID,
+    request: Request,
+    actor: CurrentActor,
+    body: ApproveComplaintRequest | None = None,
+) -> dict[str, Any]:
+    """Admin approves an awaiting_review complaint, admits it, and auto-assigns a matching worker."""
+    if not (actor.has_role(Role.ADMIN) or actor.has_role(Role.NIGAM) or actor.has_role(Role.REVIEWER)):
+        raise HTTPException(403, "Reviewer or administrator permission required")
+
+    with request.app.state.engine.begin() as connection:
+        row = connection.execute(
+            text("""
+                SELECT id, state, canonical_category, claimed_category, content_revision,
+                       pilot_id, area_id
+                FROM reports WHERE id = :id AND deleted_at IS NULL FOR UPDATE
+            """),
+            {"id": report_id},
+        ).mappings().one_or_none()
+        if row is None:
+            raise HTTPException(404, "Complaint not found")
+        if row["state"] in {"rejected", "out_of_scope"}:
+            raise HTTPException(409, f"Cannot approve a complaint in state '{row['state']}'")
+
+        issue_id = connection.execute(
+            text("SELECT issue_id FROM issue_report_links WHERE report_id = :id AND active"),
+            {"id": report_id},
+        ).scalar_one_or_none()
+
+        if issue_id is None:
+            confirmed_cat = (
+                (body.category if body and body.category else None)
+                or row["canonical_category"]
+                or row["claimed_category"]
+            )
+            reason = (
+                body.reason.strip()
+                if body and body.reason and len(body.reason.strip()) >= 5
+                else "Approved by administrator for field assignment"
+            )
+            review_decide(
+                connection,
+                report_id,
+                actor,
+                ReviewDecision(
+                    expected_revision=int(row["content_revision"]),
+                    request_id=uuid4(),
+                    decision="accepted",
+                    category=confirmed_cat,
+                    reason=reason,
+                ),
+            )
+            locked = report_locked(connection, report_id)
+            admit(connection, report_id, int(locked["content_revision"]))
+            locked = report_locked(connection, report_id)
+            if locked["state"] != "admitted":
+                cands = [
+                    c
+                    for c in candidates(connection, locked)
+                    if not c["asset_conflict"] and c["status"] != "resolved"
+                ]
+                if cands:
+                    link(
+                        connection,
+                        locked,
+                        cands[0]["id"],
+                        actor.id,
+                        "reviewed_duplicate",
+                        reason,
+                        True,
+                    )
+                else:
+                    created_id = new_issue(connection, locked, actor.id, reason)
+                    link(connection, locked, created_id, actor.id, "new", reason, True)
+
+            issue_id = connection.execute(
+                text("SELECT issue_id FROM issue_report_links WHERE report_id = :id AND active"),
+                {"id": report_id},
+            ).scalar_one_or_none()
+
+        if issue_id is None:
+            raise HTTPException(409, "Complaint could not be linked to an issue")
+
+        if request.app.state.settings.app_mode == "demo":
+            ensure_demo_workers(connection)
+        auto_assign_issue(connection, issue_id, actor_id=actor.id)
+        issue_rev = connection.execute(
+            text("SELECT row_version FROM issues WHERE id = :id"),
+            {"id": issue_id},
+        ).scalar_one()
+        refresh_priority(connection, issue_id, int(issue_rev))
+
+    return get_complaint_detail(report_id, request, actor)
+
+
+@router.post("/complaints/{report_id}/citizen-review")
+@compat_router.post("/complaints/{report_id}/citizen-review")
+def submit_citizen_review(
+    report_id: UUID,
+    body: CitizenReviewRequest,
+    request: Request,
+    actor: CurrentActor,
+) -> dict[str, Any]:
+    """Citizen submits a rating & review on a worker's repair after-photo proof."""
+    if any(grant.role != Role.CITIZEN for grant in actor.grants):
+        raise HTTPException(403, "Only citizen accounts can review repairs")
+
+    with request.app.state.engine.begin() as connection:
+        issue_id = connection.execute(
+            text("""
+                SELECT irl.issue_id
+                FROM reports r
+                JOIN issue_report_links irl ON irl.report_id = r.id AND irl.active
+                WHERE r.id = :id AND r.deleted_at IS NULL
+            """),
+            {"id": report_id},
+        ).scalar_one_or_none()
+        if issue_id is None:
+            raise HTTPException(404, "Admitted complaint not found")
+
+        latest_repair_id = connection.execute(
+            text("""
+                SELECT id FROM resolution_records
+                WHERE issue_id = :issue_id
+                ORDER BY repaired_at DESC, id DESC
+                LIMIT 1
+            """),
+            {"issue_id": issue_id},
+        ).scalar_one_or_none()
+        if latest_repair_id is None:
+            raise HTTPException(409, "Worker after-photo proof must be uploaded before reviewing")
+
+        connection.execute(
+            text("""
+                INSERT INTO repair_reviews (
+                    issue_id, resolution_record_id, reviewer_id, rating, satisfied, comment
+                )
+                VALUES (:issue_id, :repair_id, :reviewer_id, :rating, :satisfied, :comment)
+                ON CONFLICT (issue_id, reviewer_id) DO UPDATE SET
+                    resolution_record_id = EXCLUDED.resolution_record_id,
+                    rating = EXCLUDED.rating,
+                    satisfied = EXCLUDED.satisfied,
+                    comment = EXCLUDED.comment,
+                    updated_at = now()
+            """),
+            {
+                "issue_id": issue_id,
+                "repair_id": latest_repair_id,
+                "reviewer_id": actor.id,
+                "rating": body.rating,
+                "satisfied": body.satisfied,
+                "comment": body.comment.strip() or None,
+            },
+        )
+        return _citizen_reviews_summary(connection, issue_id, actor, has_repairs=True)
+
+
 @compat_router.patch("/complaints/{report_id}")
 @router.patch("/complaints/{report_id}")
 def update_complaint_review(
@@ -571,7 +878,7 @@ def update_complaint_review(
     request: Request,
     actor: CurrentActor,
 ) -> dict[str, Any]:
-    """Admin update of status or priority for complaint review."""
+    """Admin review update; manual status overrides on admitted issues are forbidden."""
     if not (actor.has_role(Role.ADMIN) or actor.has_role(Role.NIGAM) or actor.has_role(Role.REVIEWER)):
         raise HTTPException(403, "Reviewer or administrator permission required")
 
@@ -586,26 +893,13 @@ def update_complaint_review(
                 raise HTTPException(404, "Report not found")
             accepted = current["state"] == "admitted" and current["issue_id"] is not None
             previous_state = current["issue_status"] if accepted else current["state"]
-            if accepted and body.status in ISSUE_REVIEW_STATUSES:
-                connection.execute(
-                    text(
-                        "UPDATE issues SET status=:status, row_version=row_version+1, updated_at=NOW() WHERE id=:id"
-                    ),
-                    {"status": body.status, "id": current["issue_id"]},
+            if accepted:
+                raise HTTPException(
+                    403,
+                    "Admin cannot manually change complaint status. Approve to assign a worker, "
+                    "then mark done after worker proof is uploaded.",
                 )
-                issue_event(
-                    connection,
-                    current["issue_id"],
-                    "status_changed",
-                    actor.id,
-                    body.priority_reason or "Review updated via console",
-                    {"report_id": str(report_id)},
-                    from_state=current["issue_status"],
-                    to_state=body.status,
-                )
-                if body.status == "resolved" and current["issue_status"] != "resolved":
-                    apply_issue_resolved(connection, issue_id=current["issue_id"], actor_id=actor.id)
-            elif not accepted and body.status in REPORT_REVIEW_STATUSES:
+            elif body.status in REPORT_REVIEW_STATUSES:
                 connection.execute(
                     text("UPDATE reports SET state=:state, updated_at=NOW() WHERE id=:id"),
                     {"state": body.status, "id": report_id},
@@ -619,11 +913,10 @@ def update_complaint_review(
                         reason=body.priority_reason,
                     )
             else:
-                allowed = ISSUE_REVIEW_STATUSES if accepted else REPORT_REVIEW_STATUSES
                 raise HTTPException(
                     409,
-                    f"An {'accepted' if accepted else 'unaccepted'} report can only be set to: "
-                    + ", ".join(sorted(allowed)),
+                    "An unaccepted report can only be set to: "
+                    + ", ".join(sorted(REPORT_REVIEW_STATUSES)),
                 )
         connection.execute(
             text("""

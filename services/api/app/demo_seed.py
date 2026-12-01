@@ -154,8 +154,12 @@ def seed_foundation(
             },
         )
     seed_identities(connection, settings, pilot_id)
+    from app.domain.assignment import auto_assign_open_issues, ensure_demo_workers
     from app.domain.priority import seed_priority
 
+    if settings.app_mode == "demo":
+        ensure_demo_workers(connection)
+        auto_assign_open_issues(connection)
     seed_priority(connection, pilot_id, snapshot_id)
     return pilot_id
 

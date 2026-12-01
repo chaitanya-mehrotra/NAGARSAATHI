@@ -15,6 +15,7 @@ from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import Connection, text
 
 from app.auth import create_access_token, load_actor
+from app.domain.assignment import DEMO_WORKERS_BY_KEY, demo_worker_specs_public, ensure_demo_workers
 from app.domain.enums import Role
 from app.domain.reputation import (
     DEFAULT_REPUTATION,
@@ -226,9 +227,11 @@ def google_challenge(request: Request) -> dict[str, str]:
 def auth_options(request: Request) -> dict[str, Any]:
     settings = request.app.state.settings
     phone_enabled = phone_auth_configured(settings)
+    is_demo = demo_enabled(request)
     return {
         "google_client_id": settings.google_client_id or None,
-        "demo_enabled": demo_enabled(request),
+        "demo_enabled": is_demo,
+        "demo_workers": demo_worker_specs_public() if is_demo else [],
         "phone_auth_enabled": phone_enabled,
         "supabase_url": settings.supabase_url.rstrip("/") if phone_enabled else None,
         "supabase_publishable_key": settings.supabase_publishable_key.strip() if phone_enabled else None,
@@ -268,7 +271,7 @@ def phone_sign_in(body: PhoneAuthRequest, request: Request) -> AuthResponse:
         if user:
             if not user["active"]:
                 raise HTTPException(403, "Account has been deactivated. Contact administration.")
-            if user["user_role"] != "citizen":
+            if user["user_role"] not in {"citizen", "operator"}:
                 raise HTTPException(403, "Staff accounts cannot sign in with phone OTP")
             user_id = user["id"]
             user_role = user["user_role"]
@@ -503,7 +506,10 @@ def google_sign_in(body: GoogleAuthRequest, request: Request) -> AuthResponse:
 
 
 class DemoLoginRequest(BaseModel):
-    account_type: str = Field(default="admin", description="'admin' for platform administrator, 'citizen' for citizen")
+    account_type: str = Field(
+        default="admin",
+        description="'admin', 'citizen', 'worker', or 'worker:<specialty_key>'",
+    )
 
 
 class StandardLoginRequest(BaseModel):
@@ -517,13 +523,30 @@ def demo_login(body: DemoLoginRequest, request: Request) -> AuthResponse:
     """One-click demo authentication; exists only when APP_MODE is demo/test."""
     if not demo_enabled(request):
         raise HTTPException(404, "Not found")
-    is_admin = body.account_type.lower() in {"admin", "nigam", "reviewer"}
-    email = "admin@nagarsaathi.gov.in" if is_admin else "citizen@gmail.com"
-    name = "Nagar Saathi Administrator" if is_admin else "Citizen Saathi"
-    role = "admin" if is_admin else "citizen"
-    auth_sub = f"demo:{role}"
+    kind = body.account_type.strip().lower()
+    if kind in {"admin", "nigam", "reviewer"}:
+        email = "admin@nagarsaathi.gov.in"
+        name = "Nagar Saathi Administrator"
+        role = "admin"
+        auth_sub = "demo:admin"
+    elif kind == "worker" or kind.startswith("worker:"):
+        worker_key = kind.split(":", 1)[1] if ":" in kind else "pothole_1"
+        spec = DEMO_WORKERS_BY_KEY.get(worker_key)
+        if spec is None:
+            raise HTTPException(422, "Unknown demo worker account")
+        email = spec.email
+        name = spec.name
+        role = "operator"
+        auth_sub = spec.auth_subject
+    else:
+        email = "citizen@gmail.com"
+        name = "Citizen Saathi"
+        role = "citizen"
+        auth_sub = "demo:citizen"
 
     with request.app.state.engine.begin() as connection:
+        if role in {"admin", "operator"} and request.app.state.settings.app_mode == "demo":
+            ensure_demo_workers(connection)
         rep_col = (
             "reputation_points"
             if _reputation_column_ready(connection)
@@ -531,9 +554,9 @@ def demo_login(body: DemoLoginRequest, request: Request) -> AuthResponse:
         )
         user = connection.execute(
             text(
-                f"SELECT id, auth_subject, display_name, email, COALESCE(role, 'citizen') as user_role, {rep_col}, created_at, active FROM users WHERE email=:email"
+                f"SELECT id, auth_subject, display_name, email, COALESCE(role, 'citizen') as user_role, {rep_col}, created_at, active FROM users WHERE auth_subject=:sub OR email=:email ORDER BY (auth_subject=:sub) DESC LIMIT 1"
             ),
-            {"email": email},
+            {"sub": auth_sub, "email": email},
         ).mappings().one_or_none()
 
         rep_points = DEFAULT_REPUTATION

@@ -32,6 +32,9 @@ import {
   BarChart3,
   PanelLeftClose,
   PanelLeftOpen,
+  HardHat,
+  Star,
+  Users,
 } from "lucide-react";
 import ComplaintMap, { MapRow } from "./components/ComplaintMap";
 import { IssueCounts, GroupingControls } from "./components/Grouping";
@@ -43,6 +46,10 @@ import { PhoneOtpFlow } from "./components/PhoneOtpFlow";
 import { cardTitle, relativeDay, shortReference } from "./components/cardText";
 import { AuditLog } from "./components/AuditLog";
 import { ReportHistory } from "./components/History";
+import { FieldWork } from "./components/FieldWork";
+import { Workers } from "./components/Workers";
+import { WorkerDashboard } from "./components/WorkerDashboard";
+import { RepairReviews } from "./components/RepairReviews";
 import {
   identity,
   request,
@@ -55,6 +62,9 @@ import {
   getStoredToken,
   AuthOptions,
   StoredUser,
+  DemoWorkerOption,
+  CitizenReviewsSummary,
+  approveComplaint,
   reportPhotoUrl,
   deduplicateKeepOne,
   refreshMe,
@@ -92,9 +102,16 @@ export const statusLabels: Record<string, string> = {
 
 // The stages a report can show, in lifecycle order (matches the API's display status).
 const stages = Object.keys(statusLabels);
-// Reviewers move a report between these before it is accepted, and its issue between these after.
-const reviewStatuses = ["awaiting_review", "out_of_scope", "rejected"];
-const acceptedStatuses = ["open", "in_progress", "resolved"];
+
+const FALLBACK_DEMO_WORKERS: DemoWorkerOption[] = [
+  { key: "pothole_1", account_type: "worker:pothole_1", name: "Pothole Worker 1", team: "Roads & Potholes", categories: ["pothole", "both"] },
+  { key: "pothole_2", account_type: "worker:pothole_2", name: "Pothole Worker 2", team: "Roads & Potholes", categories: ["pothole", "both"] },
+  { key: "waterlogging_1", account_type: "worker:waterlogging_1", name: "Waterlogging Worker 1", team: "Drainage & Waterlogging", categories: ["waterlogging", "both"] },
+  { key: "waterlogging_2", account_type: "worker:waterlogging_2", name: "Waterlogging Worker 2", team: "Drainage & Waterlogging", categories: ["waterlogging", "both"] },
+  { key: "electrical", account_type: "worker:electrical", name: "Electrical & Poles Worker", team: "Electrical & Lighting", categories: ["electric_pole_fallen", "streetlight_failure"] },
+  { key: "garbage", account_type: "worker:garbage", name: "Sanitation & Garbage Worker", team: "Solid Waste", categories: ["garbage_accumulation"] },
+  { key: "civic", account_type: "worker:civic", name: "Sewage & Civic Worker", team: "Drainage & Civic", categories: ["sewage_overflow", "other_civic_issue"] },
+];
 
 const nav: [string, any][] = [
   ["Overview", LayoutDashboard],
@@ -108,6 +125,8 @@ const pagePaths: Record<string, string> = {
   "Report Issue": "/report",
   "Complaint Map": "/map",
   "My Reports": "/my-reports",
+  Workers: "/workers",
+  "My Tasks": "/my-tasks",
   "Audit Log": "/audit",
   Reports: "/reports",
 };
@@ -245,8 +264,13 @@ export function App() {
   // Authentication State
   const [user, setUser] = useState<StoredUser | null>(getStoredUser);
   const isAdmin = user?.role === "admin";
+  const isWorker = user?.role === "operator";
   const isNigam = user?.role === "nigam" || isAdmin;
-  const navItems: [string, any][] = isAdmin ? [...nav, ["Reports", BarChart3], ["Audit Log", ScrollText]] : nav;
+  const navItems: [string, any][] = isAdmin
+    ? [...nav, ["Workers", Users], ["Reports", BarChart3], ["Audit Log", ScrollText]]
+    : isWorker
+      ? [["My Tasks", HardHat], ...nav.filter(([p]) => p !== "Report Issue" && p !== "My Reports")]
+      : nav;
   const [authModal, setAuthModal] = useState<boolean>(false);
   const [authTab, setAuthTab] = useState<"phone" | "login" | "demo">("phone");
   const [linkPhoneModal, setLinkPhoneModal] = useState<boolean>(false);
@@ -550,7 +574,7 @@ export function App() {
   }, [detail]);
 
   // Demo Login Handler
-  async function handleDemoLogin(type: "admin" | "citizen") {
+  async function handleDemoLogin(type: string) {
     setAuthError("");
     setAuthLoading(true);
     try {
@@ -558,7 +582,9 @@ export function App() {
       setUser(res.user);
       setDetail(null);
       setRows([]);
-      if (res.user.role === "admin" || res.user.role === "nigam") {
+      if (res.user.role === "operator") {
+        changePage("My Tasks");
+      } else if (res.user.role === "admin" || res.user.role === "nigam") {
         changePage("Overview");
       }
       setAuthModal(false);
@@ -775,7 +801,7 @@ export function App() {
     }
   }
 
-  // Admin Save Review
+  // Admin Save Review (priority & note only; complaint status is worker-driven)
   async function handleSaveReview() {
     if (!detail) return;
     setReviewSaving(true);
@@ -784,13 +810,54 @@ export function App() {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          status: reviewForm.status,
           priority: reviewForm.priority,
           priority_reason: reviewForm.priority_reason,
         }),
       });
       setDetail((d: any) => ({ ...d, ...updated }));
       notify(t("toast.reviewSaved"));
+      reload();
+    } catch (e: any) {
+      notify(t("toast.reviewFailed", { msg: e.message }));
+    } finally {
+      setReviewSaving(false);
+    }
+  }
+
+  // Admin Approve & Auto-Assign to Matching Specialty Worker
+  async function handleApproveComplaint() {
+    if (!detail) return;
+    setReviewSaving(true);
+    try {
+      const updated = await approveComplaint(detail.id, {
+        reason: reviewForm.priority_reason || undefined,
+      });
+      setDetail((d: any) => ({ ...d, ...updated }));
+      notify(t("admin.approvedToast"));
+      reload();
+    } catch (e: any) {
+      notify(t("toast.reviewFailed", { msg: e.message }));
+    } finally {
+      setReviewSaving(false);
+    }
+  }
+
+  // Admin Reject Unadmitted Report
+  async function handleRejectComplaint() {
+    if (!detail) return;
+    setReviewSaving(true);
+    try {
+      const updated = await request(`/api/v1/complaints/${detail.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          status: "rejected",
+          priority: reviewForm.priority,
+          priority_reason: reviewForm.priority_reason,
+        }),
+      });
+      setDetail((d: any) => ({ ...d, ...updated }));
+      notify(t("admin.rejectedToast"));
       reload();
     } catch (e: any) {
       notify(t("toast.reviewFailed", { msg: e.message }));
@@ -949,7 +1016,13 @@ export function App() {
         </a>
 
         <div className={"workspace-label" + (isAdmin ? " admin" : "")}>
-          {isAdmin ? t("workspace.admin") : isNigam ? t("workspace.nigam") : t("workspace.citizen")}
+          {isAdmin
+            ? t("workspace.admin")
+            : isWorker
+              ? t("workspace.worker")
+              : isNigam
+                ? t("workspace.nigam")
+                : t("workspace.citizen")}
         </div>
 
         <nav
@@ -1064,7 +1137,7 @@ export function App() {
               </button>
             )}
 
-            {!isNigam && (
+            {!isNigam && !isWorker && (
               <button className="primary top-report" onClick={report} aria-label={t("top.report")}>
                 <Plus size={17} />
                 <span className="top-report-label">{t("top.report")}</span>
@@ -1075,7 +1148,11 @@ export function App() {
 
         {/* MAIN BODY CONTENT */}
         <main>
-          {page === "Reports" ? (
+          {page === "Workers" ? (
+            isAdmin ? <Workers /> : <p role="alert">{t("audit.denied")}</p>
+          ) : page === "My Tasks" ? (
+            isWorker ? <WorkerDashboard /> : <p role="alert">{t("audit.denied")}</p>
+          ) : page === "Reports" ? (
             isAdmin ? <Reports /> : <p role="alert">{t("audit.denied")}</p>
           ) : page === "Audit Log" ? (
             isAdmin ? (
@@ -1920,7 +1997,7 @@ export function App() {
                               {shortReference(r.public_reference) || t("common.reportNo", { id: r.id.slice(0, 8) })}
                             </span>
 
-                            {(score != null || r.duplicate_count > 0 || r.is_suspicious) && (
+                            {(score != null || r.duplicate_count > 0 || r.is_suspicious || r.assigned_worker_name || r.review_avg != null) && (
                               <div className="row-flags">
                                 {score != null && (
                                   <span
@@ -1928,6 +2005,16 @@ export function App() {
                                     title={r.priority_reason || t("list.scoreTitle", { score: score.toFixed(1) })}
                                   >
                                     {t("card.priority", { n: score.toFixed(0) })}
+                                  </span>
+                                )}
+                                {r.assigned_worker_name && (
+                                  <span className="assigned-chip">
+                                    <HardHat size={12} /> {t("admin.assignedWorkerChip", { name: r.assigned_worker_name })}
+                                  </span>
+                                )}
+                                {r.review_avg != null && (
+                                  <span className="assigned-chip" style={{ background: "#fff8e6", color: "#9a5200" }}>
+                                    <Star size={11} fill="currentColor" /> {Number(r.review_avg).toFixed(1)}
                                   </span>
                                 )}
                                 {r.duplicate_count > 0 && (
@@ -2254,27 +2341,44 @@ export function App() {
             {/* ADMIN ONLY CONTROLS */}
             {isAdmin && (
               <>
+                {detail.work?.issue_id ? (
+                  <FieldWork
+                    work={detail.work}
+                    onChanged={() => {
+                      openDetails(detail);
+                      reload();
+                    }}
+                  />
+                ) : (
+                  detail.status !== "rejected" && (
+                    <section className="drawer-panel">
+                      <div className="drawer-panel-head">
+                        <h3>
+                          <ShieldCheck size={17} /> {t("drawer.review")}
+                        </h3>
+                      </div>
+                      <p className="muted" style={{ margin: 0, fontSize: "13px" }}>
+                        {t("admin.statusLockedNote")}
+                      </p>
+                      <div className="drawer-actions">
+                        <button className="primary" disabled={reviewSaving} onClick={handleApproveComplaint}>
+                          <CheckCheck size={15} /> {t("admin.approveAssign")}
+                        </button>
+                        <button className="danger-ghost" disabled={reviewSaving} onClick={handleRejectComplaint}>
+                          <X size={15} /> {t("admin.rejectReport")}
+                        </button>
+                      </div>
+                    </section>
+                  )
+                )}
+
                 <section className="drawer-panel">
                   <div className="drawer-panel-head">
                     <h3>
-                      <ShieldCheck size={17} /> {t("drawer.review")}
+                      <ShieldCheck size={17} /> {t("drawer.priorityField")}
                     </h3>
                   </div>
                   <div className="field-grid">
-                    <label>
-                      {t("drawer.status")}
-                      <select
-                        value={reviewForm.status}
-                        onChange={(e) => setReviewForm({ ...reviewForm, status: e.target.value })}
-                      >
-                        {/* Accepted reports move through their issue's stages; others stay in review states. */}
-                        {(acceptedStatuses.includes(detail.status) ? acceptedStatuses : reviewStatuses).map((s) => (
-                          <option key={s} value={s}>
-                            {statusName(s)}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
                     <label>
                       {t("drawer.priorityField")}
                       <select
@@ -2327,6 +2431,20 @@ export function App() {
                   </section>
                 )}
               </>
+            )}
+
+            {/* WORKER AFTER-PHOTOS & CITIZEN REVIEWS (VISIBLE TO CITIZENS AND ADMIN) */}
+            {(detail.work || detail.citizen_reviews) && (
+              <RepairReviews
+                reportId={detail.id}
+                work={detail.work}
+                citizenReviews={detail.citizen_reviews}
+                isStaff={isAdmin || isNigam}
+                onSubmitted={(updated: CitizenReviewsSummary) => {
+                  setDetail((d: any) => (d ? { ...d, citizen_reviews: updated } : d));
+                  reload();
+                }}
+              />
             )}
 
             <div className="detail-actions">
@@ -2544,6 +2662,39 @@ export function App() {
                 >
                   <span>{t("auth.demoCitizen")}</span>
                 </button>
+
+                <div style={{ borderTop: "1px solid var(--rule-soft)", paddingTop: "10px", marginTop: "4px" }}>
+                  <p className="field-label" style={{ marginBottom: "8px" }}>
+                    <HardHat size={14} style={{ verticalAlign: "-2px", marginRight: 6 }} />
+                    {t("auth.demoWorkers")}
+                  </p>
+                  <div className="worker-demo-grid">
+                    {(authOptions.demo_workers && authOptions.demo_workers.length > 0
+                      ? authOptions.demo_workers
+                      : FALLBACK_DEMO_WORKERS
+                    ).map((w) => (
+                      <button
+                        key={w.key}
+                        type="button"
+                        className="secondary"
+                        style={{
+                          justifyContent: "flex-start",
+                          textAlign: "left",
+                          padding: "8px 10px",
+                          display: "grid",
+                          gap: 2,
+                        }}
+                        disabled={authLoading}
+                        onClick={() => handleDemoLogin(w.account_type)}
+                      >
+                        <strong style={{ fontSize: "12px" }}>{w.name}</strong>
+                        <span className="muted" style={{ fontSize: "11px" }}>
+                          {w.team}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
             ) : (
               <div>

@@ -2215,3 +2215,161 @@ textarea,
 }
 .reputation-delta.pos { color: #1f5a3c; }
 .reputation-delta.neg { color: var(--critical); }
+
+/* ── Field workers, after-photo evidence & citizen reviews ────────────────── */
+.field-work {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+  background: #f9fafb;
+}
+.field-work-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.evidence {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--rule-soft);
+  border-radius: 10px;
+  background: var(--paper);
+}
+.evidence-photos {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+  gap: 8px;
+}
+.evidence-photo {
+  display: block;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--rule-soft);
+  aspect-ratio: 4 / 3;
+  background: #f0f2f4;
+}
+.evidence-photo img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.evidence-checklist {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.evidence-checklist li {
+  font-size: 0.78rem;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--rule-soft);
+}
+.evidence-checklist li.ok {
+  background: #eef6f0;
+  color: #1f5a3c;
+  border-color: #c5decb;
+}
+.evidence-checklist li.no {
+  background: #fdf2f2;
+  color: var(--critical);
+}
+.evidence-far {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #9a5200;
+  font-weight: 600;
+  font-size: 0.85rem;
+}
+.field-hint {
+  font-size: 0.84rem;
+  margin: 0;
+}
+.inactive-row {
+  opacity: 0.55;
+}
+.assigned-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #eef3f8;
+  color: #1d4e78;
+}
+.worker-grid {
+  display: grid;
+  grid-template-columns: minmax(280px, 360px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 900px) {
+  .worker-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.worker-task-card {
+  text-align: left;
+  width: 100%;
+  cursor: pointer;
+  border: 1px solid var(--rule-soft);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+.worker-task-card.selected {
+  border-color: var(--ink);
+  box-shadow: 0 0 0 2px rgba(24, 34, 48, 0.08);
+}
+.worker-stats-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.worker-demo-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 8px;
+}
+.star-rating {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.star-btn {
+  border: 1px solid var(--rule);
+  background: var(--paper);
+  border-radius: 8px;
+  padding: 6px 8px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--muted);
+}
+.star-btn.active {
+  background: #fff8e6;
+  border-color: #d99b1e;
+  color: #a66a00;
+}
+.review-card {
+  padding: 10px 12px;
+  border: 1px solid var(--rule-soft);
+  border-radius: 10px;
+  background: var(--paper);
+  display: grid;
+  gap: 4px;
+}
+.review-list {
+  display: grid;
+  gap: 8px;
+}

@@ -263,9 +263,24 @@ def media_content(media_id: UUID, request: Request, actor: CurrentActor) -> Resp
                 .one_or_none()
             )
             if repair is not None:
+                # Both admins and citizens can view worker after-photos as repair proof.
+                repair_allowed = True
+            elif row["report_id"] is not None:
+                # The field worker assigned to an issue may see the photos citizens reported.
                 from app.routes.work import operator
 
-                repair_allowed = actor.can_review(repair["area_id"]) or operator(actor, repair)
+                linked = (
+                    connection.execute(
+                        text(
+                            "SELECT i.* FROM issues i JOIN issue_report_links l "
+                            "ON l.issue_id=i.id AND l.active WHERE l.report_id=:report"
+                        ),
+                        {"report": row["report_id"]},
+                    )
+                    .mappings()
+                    .one_or_none()
+                )
+                repair_allowed = linked is not None and operator(actor, linked)
         if row is None or (
             row["owner_id"] != actor.id
             and not repair_allowed

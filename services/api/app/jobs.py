@@ -209,8 +209,6 @@ def process_once(
                     claimed_category=current["claimed_category"],
                     reason=suspicious_reason,
                 )
-            if accepted and location.state == "located":
-                enqueue(connection, report_id, current["content_revision"], "admit_report")
             finish(connection, job["id"], worker)
     except Exception as error:
         # The stored reason is generic; keep the real cause in the worker log.

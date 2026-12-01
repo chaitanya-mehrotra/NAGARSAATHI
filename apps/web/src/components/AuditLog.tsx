@@ -8,6 +8,7 @@ const KNOWN_ACTIONS = [
   "status_changed", "report_linked", "report_unlinked", "soft_delete", "restore",
   "deduplication_delete", "assigned", "start", "submit_repair", "verify", "reject", "reopen", "archive",
   "merged", "split", "report_reclassified", "priority_reviewed",
+  "blocked", "worker_added", "worker_promoted", "worker_deactivated", "worker_reactivated",
 ];
 
 const emptyFilters = { action: "", report_id: "", since: "", until: "" };

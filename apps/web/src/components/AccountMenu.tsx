@@ -22,7 +22,7 @@ const ROLE_KEYS: Record<string, string> = {
   admin: "account.role.admin",
   nigam: "account.role.nigam",
   reviewer: "account.role.nigam",
-  operator: "account.role.nigam",
+  operator: "account.role.worker",
   citizen: "account.role.citizen",
 };
 

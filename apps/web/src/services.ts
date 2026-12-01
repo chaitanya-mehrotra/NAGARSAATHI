@@ -36,9 +36,37 @@ export interface ReputationSummary {
   events: ReputationEvent[];
 }
 
+export interface DemoWorkerOption {
+  key: string;
+  account_type: string;
+  name: string;
+  team: string;
+  categories: string[];
+}
+
+export interface RepairReviewItem {
+  id: string;
+  reviewer_name: string;
+  rating: number;
+  satisfied: boolean;
+  comment: string;
+  created_at: string;
+  updated_at: string;
+  is_mine: boolean;
+}
+
+export interface CitizenReviewsSummary {
+  average_rating: number | null;
+  count: number;
+  can_review: boolean;
+  my_review: RepairReviewItem | null;
+  items: RepairReviewItem[];
+}
+
 export interface AuthOptions {
   google_client_id: string | null;
   demo_enabled: boolean;
+  demo_workers?: DemoWorkerOption[];
   phone_auth_enabled: boolean;
   supabase_url: string | null;
   supabase_publishable_key: string | null;
@@ -447,7 +475,7 @@ export async function linkPhoneAccount(accessToken: string): Promise<StoredUser>
   return updated;
 }
 
-export async function loginWithDemo(accountType: "admin" | "citizen"): Promise<{ access_token: string; user: StoredUser }> {
+export async function loginWithDemo(accountType: string): Promise<{ access_token: string; user: StoredUser }> {
   const data = await request("/api/v1/auth/demo-login", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -468,6 +496,7 @@ export async function getAuthOptions(): Promise<AuthOptions> {
     return {
       google_client_id: res?.google_client_id ?? null,
       demo_enabled: Boolean(res?.demo_enabled),
+      demo_workers: Array.isArray(res?.demo_workers) ? res.demo_workers : [],
       phone_auth_enabled: Boolean(res?.phone_auth_enabled ?? (supabase_url && supabase_publishable_key)),
       supabase_url,
       supabase_publishable_key,
@@ -476,11 +505,50 @@ export async function getAuthOptions(): Promise<AuthOptions> {
     return {
       google_client_id: null,
       demo_enabled: false,
+      demo_workers: [],
       phone_auth_enabled: Boolean(fallbackUrl && fallbackKey),
       supabase_url: fallbackUrl,
       supabase_publishable_key: fallbackKey,
     };
   }
+}
+
+export function newUuid(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export async function approveComplaint(
+  reportId: string,
+  body?: { category?: string; reason?: string },
+): Promise<any> {
+  return request(`/api/v1/complaints/${reportId}/approve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+  });
+}
+
+export async function submitCitizenReview(
+  reportId: string,
+  body: { rating: number; satisfied: boolean; comment: string },
+): Promise<CitizenReviewsSummary> {
+  return request(`/api/v1/complaints/${reportId}/citizen-review`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
 }
 
 export async function deduplicateKeepOne(reportId: string, reason?: string): Promise<{ status: string; message: string; deleted_count: number }> {
