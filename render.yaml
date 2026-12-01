@@ -1,0 +1,87 @@
+# Render Blueprint for NagarSaathi V2
+# Docs: https://render.com/docs/blueprint-spec
+#
+# Notes on ML models:
+# - AI-generated photo detector (models/photo-origin-frontier.onnx via onnxruntime + C2PA)
+#   runs INSIDE nagarsaathi-api on upload (~42 MB ONNX model, works on Render Free).
+# - YOLO11n complaint detector (models/nagarsaathi-combined-v3.pt via PyTorch + Ultralytics)
+#   runs in a separate background worker polling the Postgres job queue.
+#   Render does not offer a free Background Worker tier and PyTorch + YOLO needs >512 MB RAM,
+#   so either:
+#     (a) Uncomment nagarsaathi-worker below on a Render Standard plan (2 GB RAM),
+#     (b) Run `python -m worker` on your laptop/external host pointed at the same Supabase DATABASE_URL, or
+#     (c) Set VALIDATION_PROVIDER=human_review on nagarsaathi-api if no worker is running.
+
+services:
+  - type: web
+    name: nagarsaathi-api
+    runtime: docker
+    dockerfilePath: ./infrastructure/docker/api.Dockerfile
+    plan: free
+    healthCheckPath: /api/v1/health/ready
+    envVars:
+      - key: APP_MODE
+        value: demo
+      - key: AUTH_PROVIDER
+        value: demo
+      - key: VALIDATION_PROVIDER
+        value: yolo
+      - key: STORAGE_BACKEND
+        value: supabase
+      - key: SUPABASE_STORAGE_BUCKET
+        value: complaint-photos
+      - key: ALLOW_HOSTED_DEMO_SEED
+        value: "true"
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_PUBLISHABLE_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+
+  - type: web
+    name: nagarsaathi-web
+    runtime: static
+    buildCommand: npm ci && npm run build
+    staticPublishPath: apps/web/dist
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      - key: VITE_API_BASE_URL
+        sync: false
+      - key: VITE_GOOGLE_CLIENT_ID
+        sync: false
+
+  # Optional: Paid Background Worker for automated YOLO11n category verification (needs >=2 GB RAM)
+  # - type: worker
+  #   name: nagarsaathi-worker
+  #   runtime: docker
+  #   dockerfilePath: ./infrastructure/docker/worker.Dockerfile
+  #   plan: standard
+  #   envVars:
+  #     - key: APP_MODE
+  #       value: demo
+  #     - key: VALIDATION_PROVIDER
+  #       value: yolo
+  #     - key: YOLO_DEVICE
+  #       value: cpu
+  #     - key: STORAGE_BACKEND
+  #       value: supabase
+  #     - key: SUPABASE_STORAGE_BUCKET
+  #       value: complaint-photos
+  #     - key: DATABASE_URL
+  #       sync: false
+  #     - key: SUPABASE_URL
+  #       sync: false
+  #     - key: SUPABASE_SERVICE_ROLE_KEY
+  #       sync: false

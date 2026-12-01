@@ -6,13 +6,23 @@ import {
   CheckCheck,
   ClipboardList,
   HardHat,
+  ImagePlus,
   MapPin,
+  Navigation,
   Play,
   RefreshCw,
   Upload,
+  X,
 } from "lucide-react";
 import { useI18n } from "../i18n";
 import { newUuid, request } from "../services";
+import {
+  distanceMetres,
+  FAR_FROM_ISSUE_METRES,
+  MAX_PHOTO_BYTES,
+  normalizePhotoFile,
+  openDirections,
+} from "../phoneMedia";
 import { EvidencePhoto, type RepairRecord } from "./FieldWork";
 import { PinMap } from "./PinMap";
 
@@ -109,6 +119,7 @@ export function WorkerDashboard() {
 
   // Proof submission form state
   const [files, setFiles] = useState<File[]>([]);
+  const [filePreviews, setFilePreviews] = useState<string[]>([]);
   const [notes, setNotes] = useState("");
   const [checklist, setChecklist] = useState<Record<string, boolean>>({});
   const [location, setLocation] = useState<{ latitude: number; longitude: number; accuracy_m?: number } | null>(null);
@@ -118,6 +129,16 @@ export function WorkerDashboard() {
   const gpsRequest = useRef(0);
   const backButton = useRef<HTMLButtonElement>(null);
   const taskList = useRef<HTMLDivElement>(null);
+  const proofCameraInput = useRef<HTMLInputElement>(null);
+  const proofGalleryInput = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const urls = files.map((file) => URL.createObjectURL(file));
+    setFilePreviews(urls);
+    return () => {
+      urls.forEach((url) => URL.revokeObjectURL(url));
+    };
+  }, [files]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -264,6 +285,27 @@ export function WorkerDashboard() {
       },
       { enableHighAccuracy: true, timeout: 10000 },
     );
+  }
+
+  async function addProofFiles(selected: FileList | null) {
+    if (!selected?.length) return;
+    setError("");
+    const accepted: File[] = [];
+    for (const raw of Array.from(selected)) {
+      if (raw.size > MAX_PHOTO_BYTES) {
+        setError(t("err.photoSize"));
+        continue;
+      }
+      const normalized = await normalizePhotoFile(raw);
+      if (!normalized) {
+        setError(t("err.photoType"));
+        continue;
+      }
+      accepted.push(normalized);
+    }
+    if (accepted.length) {
+      setFiles((prev) => [...prev, ...accepted].slice(0, 3));
+    }
   }
 
   async function handleSubmitProof(e: React.FormEvent) {
@@ -451,6 +493,16 @@ export function WorkerDashboard() {
                 </p>
               )}
 
+              <div className="worker-actions">
+                <button
+                  type="button"
+                  className="worker-secondary"
+                  onClick={() => openDirections(issue.point.latitude, issue.point.longitude)}
+                >
+                  <Navigation size={15} aria-hidden="true" /> {t("worker.directions")}
+                </button>
+              </div>
+
               {issue.status === "resolution_pending" && (
                 <p className="worker-notice worker-pending">{t("worker.pendingReview")}</p>
               )}
@@ -511,19 +563,71 @@ export function WorkerDashboard() {
                     <Camera size={16} /> {t("worker.submitProofTitle")}
                   </h3>
 
-                  <label className="field-full">
+                  <div className="field-full">
                     <span className="field-label">{t("worker.afterPhotosLabel")}</span>
                     <input
+                      ref={proofCameraInput}
+                      hidden
                       type="file"
-                      accept="image/jpeg,image/png,image/webp"
-                      multiple
+                      accept="image/jpeg,image/png"
+                      capture="environment"
                       onChange={(e) => {
-                        const chosen = Array.from(e.target.files ?? []).slice(0, 3);
-                        setFiles(chosen);
+                        void addProofFiles(e.currentTarget.files);
+                        e.currentTarget.value = "";
                       }}
                     />
-                    <span className="muted field-hint">{t("worker.afterPhotosHint")}</span>
-                  </label>
+                    <input
+                      ref={proofGalleryInput}
+                      hidden
+                      type="file"
+                      accept="image/jpeg,image/png"
+                      multiple
+                      onChange={(e) => {
+                        void addProofFiles(e.currentTarget.files);
+                        e.currentTarget.value = "";
+                      }}
+                    />
+                    <div className="photo-capture-actions">
+                      <button
+                        type="button"
+                        className="worker-secondary"
+                        disabled={busy || files.length >= 3}
+                        onClick={() => proofCameraInput.current?.click()}
+                      >
+                        <Camera size={15} aria-hidden="true" /> {t("phone.takePhoto")}
+                      </button>
+                      <button
+                        type="button"
+                        className="worker-secondary"
+                        disabled={busy || files.length >= 3}
+                        onClick={() => proofGalleryInput.current?.click()}
+                      >
+                        <ImagePlus size={15} aria-hidden="true" /> {t("phone.chooseGallery")}
+                      </button>
+                    </div>
+                    <p className="muted field-hint" style={{ marginTop: 6 }}>
+                      {files.length > 0
+                        ? t("worker.photoCount", { count: files.length })
+                        : t("worker.afterPhotosHint")}
+                    </p>
+                    {filePreviews.length > 0 && (
+                      <div className="proof-preview-grid">
+                        {filePreviews.map((url, idx) => (
+                          <div key={url} className="proof-preview-card">
+                            <img src={url} alt={files[idx]?.name || ""} />
+                            <button
+                              type="button"
+                              className="proof-remove-btn"
+                              aria-label={t("worker.removePhoto")}
+                              onClick={() => setFiles((prev) => prev.filter((_, i) => i !== idx))}
+                            >
+                              <X size={13} aria-hidden="true" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
 
                   <div>
                     <span className="field-label">{t("worker.mapLocationHint")}</span>
@@ -540,6 +644,16 @@ export function WorkerDashboard() {
                         </span>
                       )}
                     </div>
+                    {location && (() => {
+                      const distanceM = Math.round(distanceMetres(location, issue.point));
+                      const isFar = distanceM > FAR_FROM_ISSUE_METRES;
+                      return (
+                        <p className={`worker-distance-chip${isFar ? " far" : ""}`}>
+                          {isFar ? <AlertTriangle size={14} aria-hidden="true" /> : <MapPin size={14} aria-hidden="true" />}
+                          {t(isFar ? "worker.distanceFar" : "worker.distanceNear", { m: distanceM })}
+                        </p>
+                      );
+                    })()}
                     {gpsError && (
                       <p className="field-hint" style={{ color: "#9a5200", marginBottom: 6 }}>
                         {gpsError}

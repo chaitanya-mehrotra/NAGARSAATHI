@@ -35,7 +35,9 @@ import {
   HardHat,
   Star,
   Users,
+  Camera,
 } from "lucide-react";
+import { MAX_PHOTO_BYTES, normalizePhotoFile } from "./phoneMedia";
 import ComplaintMap, { MapRow } from "./components/ComplaintMap";
 import { useComplaintBoundaries } from "./components/ComplaintHeatmap";
 import { IssueCounts, GroupingControls } from "./components/Grouping";
@@ -324,6 +326,7 @@ export function App() {
   const [suggestedLandmark, setSuggestedLandmark] = useState("");
 
   const fileInput = useRef<HTMLInputElement>(null);
+  const cameraInput = useRef<HTMLInputElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
 
   const reload = () => setRefresh((x) => x + 1);
@@ -775,21 +778,37 @@ export function App() {
     fileInput.current?.click();
   }
 
+  function openCameraPicker() {
+    if (!user) {
+      setAuthModal(true);
+      notify(t("photo.signIn"));
+      return;
+    }
+    cameraInput.current?.click();
+  }
+
   function chooseFile(file: File) {
     if (!user) {
       openPhotoPicker();
       return;
     }
-    if (file.size > 10 * 1024 * 1024) {
+    if (file.size > MAX_PHOTO_BYTES) {
       setFormError(t("err.photoSize"));
       return;
     }
-    if (!["image/jpeg", "image/png"].includes(file.type)) {
-      setFormError(t("err.photoType"));
+    if (["image/jpeg", "image/png"].includes(file.type)) {
+      setFormError("");
+      setForm((f) => ({ ...f, file, fileOwner: user.id, analysis: null }));
       return;
     }
-    setFormError("");
-    setForm((f) => ({ ...f, file, fileOwner: user.id, analysis: null }));
+    void normalizePhotoFile(file).then((normalized) => {
+      if (!normalized) {
+        setFormError(t("err.photoType"));
+        return;
+      }
+      setFormError("");
+      setForm((f) => ({ ...f, file: normalized, fileOwner: user.id, analysis: null }));
+    });
   }
 
   function resetPhoto(message: string) {
@@ -1475,11 +1494,30 @@ export function App() {
                             if (file) chooseFile(file);
                           }}
                         />
+                        <input
+                          ref={cameraInput}
+                          hidden
+                          type="file"
+                          accept="image/jpeg,image/png"
+                          capture="environment"
+                          onChange={(e) => {
+                            const file = e.currentTarget.files?.[0];
+                            e.currentTarget.value = "";
+                            if (file) chooseFile(file);
+                          }}
+                        />
 
                         {preview ? (
                           <div className="photo-preview">
                             <img src={preview} alt={t("photo.alt")} />
                             <div className="button-row">
+                              <button
+                                type="button"
+                                className="secondary"
+                                onClick={openCameraPicker}
+                              >
+                                <Camera size={15} aria-hidden="true" /> {t("phone.takePhoto")}
+                              </button>
                               <button
                                 type="button"
                                 className="secondary"
@@ -1497,22 +1535,33 @@ export function App() {
                             </div>
                           </div>
                         ) : (
-                          <button
-                            type="button"
-                            className="upload-zone"
-                            onClick={openPhotoPicker}
-                            onDragOver={(e) => e.preventDefault()}
-                            onDrop={(e) => {
-                              e.preventDefault();
-                              if (e.dataTransfer.files?.[0]) {
-                                chooseFile(e.dataTransfer.files[0]);
-                              }
-                            }}
-                          >
-                            <Upload size={28} />
-                            <strong>{t("photo.upload")}</strong>
-                            <span>{t("photo.types")}</span>
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              className="upload-zone"
+                              onClick={openPhotoPicker}
+                              onDragOver={(e) => e.preventDefault()}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                if (e.dataTransfer.files?.[0]) {
+                                  chooseFile(e.dataTransfer.files[0]);
+                                }
+                              }}
+                            >
+                              <Upload size={28} />
+                              <strong>{t("photo.upload")}</strong>
+                              <span>{t("photo.types")}</span>
+                            </button>
+                            <div className="photo-capture-actions">
+                              <button
+                                type="button"
+                                className="secondary"
+                                onClick={openCameraPicker}
+                              >
+                                <Camera size={15} aria-hidden="true" /> {t("phone.takePhoto")}
+                              </button>
+                            </div>
+                          </>
                         )}
 
                         {photoResult && "error" in photoResult ? (

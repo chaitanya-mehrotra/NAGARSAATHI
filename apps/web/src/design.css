@@ -40,8 +40,13 @@
   color: var(--ink);
   background: var(--concrete);
 }
+* {
+  -webkit-tap-highlight-color: transparent;
+}
 body {
   background: var(--concrete);
+  overscroll-behavior-y: none;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 h1,
 h2,
@@ -1396,6 +1401,7 @@ dl {
 }
 .drawer-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 .drawer-actions .primary {
@@ -1995,7 +2001,7 @@ textarea,
     font-size: 13px;
   }
   .details-drawer {
-    padding: 40px 20px;
+    padding: 40px 20px calc(40px + env(safe-area-inset-bottom, 0px));
   }
   .toast {
     font-size: 14px;
@@ -2358,6 +2364,7 @@ textarea,
 }
 .field-work-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -2659,6 +2666,7 @@ textarea,
 }
 .star-rating {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }
@@ -2689,4 +2697,70 @@ textarea,
 .review-list {
   display: grid;
   gap: 8px;
+}
+
+/* ── Phone camera capture, after-photo previews & live distance badge ────── */
+.photo-capture-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.proof-preview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 128px));
+  gap: 8px;
+  margin-top: 8px;
+}
+.proof-preview-card {
+  position: relative;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--rule);
+  aspect-ratio: 4 / 3;
+  background: #f0f2f4;
+}
+.proof-preview-card img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.proof-remove-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 0;
+  background: rgba(29, 40, 44, 0.85);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.worker-distance-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: #eef6f0;
+  color: #1f5a3c;
+  margin: 0 0 8px;
+}
+.worker-distance-chip.far {
+  background: #fdf3e7;
+  color: #9a5200;
+}
+@media (max-width: 520px) {
+  .worker-demo-grid {
+    grid-template-columns: 1fr;
+  }
+  .photo-capture-actions button {
+    flex: 1 1 140px;
+  }
 }

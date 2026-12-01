@@ -214,7 +214,7 @@ export function RepairReviews({
             <div className="review-list">
               {summary.items.map((item) => (
                 <article key={item.id} className="review-card">
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                     <strong>{item.reviewer_name}</strong>
                     <span className="star-rating">
                       {[1, 2, 3, 4, 5].map((s) => (
