@@ -12,6 +12,7 @@ from sqlalchemy import Connection, text
 from app.bengaluru_coverage import VERSION as BENGALURU_BOUNDARY_VERSION
 from app.domain.assignment import auto_assign_issue, ensure_demo_workers
 from app.domain.enums import Role
+from app.domain.geography import ACTIVE_SERVICE_AREAS_SQL, AREA_OWNER_ORDER_SQL
 from app.domain.report_status import (
     DISPLAY_STATUS_SQL,
     REPORT_REVIEW_STATUSES,
@@ -50,6 +51,11 @@ VOTE_SUMMARY_SQL = """
 
 class ComplaintUpvote(BaseModel):
     upvoted: bool
+
+
+class ComplaintAreaCount(BaseModel):
+    area_id: UUID
+    count: int = Field(ge=0)
 
 
 def _parse_day(value: str, field: str) -> date | None:
@@ -283,9 +289,7 @@ def list_deleted_reports(
         return [dict(row) for row in rows]
 
 
-@compat_router.get("/complaints")
-@router.get("/complaints")
-def list_complaints(
+def complaint_filters(
     request: Request,
     actor: CurrentActor,
     search: str = "",
@@ -293,66 +297,108 @@ def list_complaints(
     status: str = "",
     since: str = "",
     until: str = "",
-    sort: str = "newest",
-    offset: int = 0,
-    limit: int = 40,
     mine: bool = False,
     area: str = "",
     latitude: Annotated[float | None, Query(ge=-90, le=90)] = None,
     longitude: Annotated[float | None, Query(ge=-180, le=180)] = None,
     radius_km: Annotated[float, Query(ge=0.1, le=25)] = 2,
+) -> tuple[str, dict[str, Any]]:
+    conditions = ["r.deleted_at IS NULL"]
+    params: dict[str, Any] = {"pilot": request.app.state.settings.pilot_code}
+    if (latitude is None) != (longitude is None):
+        raise HTTPException(422, "Latitude and longitude must be provided together")
+    if area:
+        conditions.append(f"""
+            (
+                EXISTS (
+                    SELECT 1 FROM areas a WHERE a.code = :area AND a.id = r.area_id
+                      AND a.boundary_version <> :city_version
+                )
+                OR :area = (
+                    SELECT code FROM ({ACTIVE_SERVICE_AREAS_SQL}) active_areas
+                    WHERE boundary_version = :city_version
+                      AND ST_Covers(geom, r.confirmed_point::geometry)
+                    ORDER BY {AREA_OWNER_ORDER_SQL} LIMIT 1
+                )
+            )
+        """)
+        params.update(area=area, city_version=BENGALURU_BOUNDARY_VERSION)
+    if latitude is not None:
+        conditions.append("""
+            ST_DWithin(r.confirmed_point,
+                ST_SetSRID(ST_MakePoint(:longitude, :latitude), 4326)::geography, :radius)
+        """)
+        params.update(latitude=latitude, longitude=longitude, radius=radius_km * 1000)
+
+    if mine:
+        conditions.append("r.reporter_id = :user_id")
+        params["user_id"] = actor.id
+
+    if search.strip():
+        conditions.append("(r.description ILIKE :search OR r.public_reference ILIKE :search)")
+        params["search"] = f"%{search.strip()}%"
+
+    if issue.strip():
+        conditions.append("r.claimed_category = :category")
+        params["category"] = issue.strip()
+
+    if status.strip():
+        conditions.append(f"({DISPLAY_STATUS_SQL}) = :status")
+        params["status"] = status.strip()
+
+    # Dates are whole days in the pilot's local time, both ends inclusive.
+    since_day, until_day = _parse_day(since, "since"), _parse_day(until, "until")
+    if since_day:
+        conditions.append("(r.received_at AT TIME ZONE 'Asia/Kolkata')::date >= :since")
+        params["since"] = since_day
+    if until_day:
+        conditions.append("(r.received_at AT TIME ZONE 'Asia/Kolkata')::date <= :until")
+        params["until"] = until_day
+    return " AND ".join(conditions), params
+
+
+ComplaintFilters = Annotated[tuple[str, dict[str, Any]], Depends(complaint_filters)]
+
+
+@router.get("/complaints/heatmap")
+def complaint_heatmap(request: Request, filters: ComplaintFilters) -> list[ComplaintAreaCount]:
+    """Count filtered complaints within each current service area."""
+    where_clause, params = filters
+    with request.app.state.engine.connect() as connection:
+        rows = connection.execute(text(f"""
+            WITH active_areas AS ({ACTIVE_SERVICE_AREAS_SQL}), area_counts AS (
+                SELECT owner.id, count(DISTINCT r.id) AS count
+                FROM {REPORT_WITH_ISSUE_SQL}
+                JOIN LATERAL (
+                    SELECT id FROM active_areas
+                    WHERE ST_Covers(geom, r.confirmed_point::geometry)
+                    ORDER BY {AREA_OWNER_ORDER_SQL} LIMIT 1
+                ) owner ON true
+                WHERE {where_clause}
+                GROUP BY owner.id
+            )
+            SELECT a.id AS area_id, coalesce(c.count, 0) AS count
+            FROM active_areas a LEFT JOIN area_counts c ON c.id = a.id
+            ORDER BY a.code
+        """), params).mappings()
+        return [ComplaintAreaCount.model_validate(row) for row in rows]
+
+
+@compat_router.get("/complaints")
+@router.get("/complaints")
+def list_complaints(
+    request: Request,
+    actor: CurrentActor,
+    filters: ComplaintFilters,
+    sort: str = "newest",
+    offset: int = 0,
+    limit: int = 40,
 ) -> dict[str, Any]:
     """Compatibility query endpoint for Chaitanya's UI complaints list & map."""
+    where_clause, filter_params = filters
+    params = {**filter_params, "limit": limit, "offset": offset, "viewer": actor.id}
     with request.app.state.engine.connect() as connection:
-        conditions = ["r.deleted_at IS NULL"]
-        params: dict[str, Any] = {"limit": limit, "offset": offset, "viewer": actor.id}
-        if (latitude is None) != (longitude is None):
-            raise HTTPException(422, "Latitude and longitude must be provided together")
-        if area:
-            conditions.append("""
-                EXISTS (
-                    SELECT 1 FROM areas a WHERE a.code = :area
-                      AND (a.id = r.area_id OR (
-                          a.boundary_version = :city_version
-                          AND ST_Covers(a.geom, r.confirmed_point::geometry)
-                      ))
-                )
-            """)
-            params["area"] = area
-            params["city_version"] = BENGALURU_BOUNDARY_VERSION
-        if latitude is not None:
-            conditions.append("""
-                ST_DWithin(r.confirmed_point,
-                    ST_SetSRID(ST_MakePoint(:longitude, :latitude), 4326)::geography, :radius)
-            """)
-            params.update(latitude=latitude, longitude=longitude, radius=radius_km * 1000)
 
-        if mine:
-            conditions.append("r.reporter_id = :user_id")
-            params["user_id"] = actor.id
-
-        if search.strip():
-            conditions.append("(r.description ILIKE :search OR r.public_reference ILIKE :search)")
-            params["search"] = f"%{search.strip()}%"
-
-        if issue.strip():
-            conditions.append("r.claimed_category = :category")
-            params["category"] = issue.strip()
-
-        if status.strip():
-            conditions.append(f"({DISPLAY_STATUS_SQL}) = :status")
-            params["status"] = status.strip()
-
-        # Dates are whole days in the pilot's local time, both ends inclusive.
-        since_day, until_day = _parse_day(since, "since"), _parse_day(until, "until")
-        if since_day:
-            conditions.append("(r.received_at AT TIME ZONE 'Asia/Kolkata')::date >= :since")
-            params["since"] = since_day
-        if until_day:
-            conditions.append("(r.received_at AT TIME ZONE 'Asia/Kolkata')::date <= :until")
-            params["until"] = until_day
-
-        where_clause = " AND ".join(conditions)
         if sort == "newest":
             order_clause = "r.received_at DESC"
         elif sort == "oldest":

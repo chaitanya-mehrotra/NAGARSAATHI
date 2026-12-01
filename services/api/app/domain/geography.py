@@ -6,6 +6,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Connection, text
 
 
+ACTIVE_SERVICE_AREAS_SQL = """
+    SELECT a.id, a.code, a.display_name, a.boundary_version, a.geom
+    FROM areas a JOIN pilots p ON p.id = a.pilot_id AND p.boundary_version = a.boundary_version
+    WHERE p.code = :pilot AND p.enabled AND a.effective_to IS NULL
+"""
+AREA_OWNER_ORDER_SQL = 'code COLLATE "C"'
+
+
 class IssuePoint(BaseModel):
     model_config = ConfigDict(extra="forbid")
     longitude: float | None = Field(default=None, ge=-180, le=180, allow_inf_nan=False, strict=True)
@@ -30,7 +38,7 @@ def assign_area(connection: Connection, pilot_id: UUID, point: IssuePoint) -> Ar
         return AreaAssignment(state="needs_review", reason="pin_not_confirmed")
     rows = (
         connection.execute(
-            text("""
+            text(f"""
         WITH point AS (SELECT ST_SetSRID(ST_MakePoint(:lon, :lat),4326) AS geom)
         SELECT p.boundary_version, ST_Covers(p.geom, point.geom) AS in_pilot,
                a.id AS area_id, a.code AS area_code
@@ -39,7 +47,7 @@ def assign_area(connection: Connection, pilot_id: UUID, point: IssuePoint) -> Ar
             SELECT id, code FROM areas
             WHERE pilot_id = p.id AND boundary_version = p.boundary_version
               AND effective_to IS NULL AND ST_Covers(geom, point.geom)
-            ORDER BY code COLLATE "C" LIMIT 1
+            ORDER BY {AREA_OWNER_ORDER_SQL} LIMIT 1
         ) a ON true
         WHERE p.id = :pilot
     """),

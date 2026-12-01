@@ -37,11 +37,13 @@ import {
   Users,
 } from "lucide-react";
 import ComplaintMap, { MapRow } from "./components/ComplaintMap";
+import { useComplaintBoundaries } from "./components/ComplaintHeatmap";
 import { IssueCounts, GroupingControls } from "./components/Grouping";
 import { Splash } from "./components/Splash";
 import { PhotoOriginNote } from "./components/PhotoOriginNote";
 import { Reports } from "./components/Reports";
 import { AccountMenu } from "./components/AccountMenu";
+import { CitizenWalkthrough, WALKTHROUGH_STOPS, walkthroughStorageKey } from "./components/CitizenWalkthrough";
 import { PhoneOtpFlow } from "./components/PhoneOtpFlow";
 import { cardTitle, relativeDay, shortReference } from "./components/cardText";
 import { AuditLog } from "./components/AuditLog";
@@ -236,7 +238,6 @@ export function App() {
   }, []);
   const [search, setSearch] = useState<string>("");
   const [complaintArea, setComplaintArea] = useState("");
-  const [complaintAreas, setComplaintAreas] = useState<{ code: string; name: string }[]>([]);
   const [nearby, setNearby] = useState<{ latitude: number; longitude: number } | null>(null);
   const [radiusKm, setRadiusKm] = useState("2");
   const [locating, setLocating] = useState(false);
@@ -272,6 +273,10 @@ export function App() {
       ? [["My Tasks", HardHat], ...nav.filter(([p]) => p !== "Report Issue" && p !== "My Reports")]
       : nav;
   const [authModal, setAuthModal] = useState<boolean>(false);
+  const citizenId = user?.role === "citizen" ? user.id : null;
+  const [walkthrough, setWalkthrough] = useState<{ citizenId: string; index: number } | null>(null);
+  const dismissedWalkthroughs = useRef(new Set<string>());
+  const walkthroughReturnFocus = useRef<HTMLElement | null>(null);
   const [authTab, setAuthTab] = useState<"phone" | "login" | "demo">("phone");
   const [linkPhoneModal, setLinkPhoneModal] = useState<boolean>(false);
   const [reputationModal, setReputationModal] = useState<boolean>(false);
@@ -328,6 +333,92 @@ export function App() {
     setMobile(false);
     setOffset(0);
   };
+
+  useEffect(() => {
+    if (!citizenId) {
+      setWalkthrough(null);
+      return;
+    }
+    if (authModal || dismissedWalkthroughs.current.has(citizenId)) return;
+    try {
+      if (localStorage.getItem(walkthroughStorageKey(citizenId)) === "seen") return;
+    } catch {
+      // The tour still works for the session if storage is unavailable.
+    }
+    setWalkthrough(current => current?.citizenId === citizenId ? current : { citizenId, index: 0 });
+  }, [citizenId, authModal]);
+
+  function openWalkthrough() {
+    if (!citizenId) return;
+    walkthroughReturnFocus.current = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+    setWalkthrough({ citizenId, index: 0 });
+  }
+
+  function dismissWalkthrough() {
+    if (!citizenId) return;
+    dismissedWalkthroughs.current.add(citizenId);
+    try {
+      localStorage.setItem(walkthroughStorageKey(citizenId), "seen");
+    } catch {
+      // The in-memory dismissal still applies.
+    }
+    setWalkthrough(null);
+    walkthroughReturnFocus.current?.focus();
+    walkthroughReturnFocus.current = null;
+  }
+
+  function goToWalkthroughPage(destination: string) {
+    if (destination === "Complaint Map") setView("map");
+    if (destination === "My Reports") setView("list");
+    changePage(destination);
+  }
+
+  function renderWalkthrough(slot: "top" | "nearby" | "map" | "report" | "photo" | "location") {
+    if (!citizenId || walkthrough?.citizenId !== citizenId || authModal) return null;
+    const { index } = walkthrough;
+    const stop = WALKTHROUGH_STOPS[index];
+    const destination = stop.page && stop.page !== page ? stop.page : undefined;
+    const reportSlot = step !== 2 || success ? "report" : form.file ? "location" : "photo";
+    const currentSlot = destination ? "top" : stop.key === "report" ? reportSlot : stop.slot;
+    if (slot !== currentSlot) return null;
+
+    let content = String(stop.key);
+    if (stop.key === "report") {
+      if (success) content = "sent";
+      else if (step === 3) content = "submit";
+      else if (step === 2) content = form.file ? "location" : "photo";
+    }
+    let description = t(`walkthrough.${content}.body`);
+    if (destination) {
+      description = t("walkthrough.navigate", { page: t(`nav.${destination}`) });
+    } else if (stop.key === "nearby" && nearby) {
+      description = t("walkthrough.nearby.radius");
+    } else if ((stop.key === "pins" || stop.key === "heatmap") && view === "list") {
+      description = t("walkthrough.showMap");
+    } else if (stop.key === "pins" && !busy && !rows.some(row => row.latitude && row.longitude)) {
+      description = t("walkthrough.noPins");
+    } else if (stop.key === "track" && !busy && rows.length === 0) {
+      description = t("walkthrough.track.empty");
+    }
+
+    return (
+      <CitizenWalkthrough
+        index={index}
+        title={t(`walkthrough.${content}.title`)}
+        description={description}
+        destination={destination ? t(`nav.${destination}`) : undefined}
+        onNavigate={() => { if (destination) goToWalkthroughPage(destination); }}
+        onStep={(next) => {
+          setWalkthrough({ citizenId, index: next });
+          const nextPage = WALKTHROUGH_STOPS[next].page;
+          if (nextPage) goToWalkthroughPage(nextPage);
+        }}
+        onDismiss={dismissWalkthrough}
+      />
+    );
+  }
 
   const report = () => {
     if (!isNigam) return changePage("Report Issue");
@@ -418,39 +509,33 @@ export function App() {
     };
   }, [onLocationStep, form.latitude, form.longitude, lang]);
 
-  useEffect(() => {
-    if (user?.role !== "citizen") return;
-    let active = true;
-    request("/api/v1/config/boundaries").then((data) => {
-      if (active) setComplaintAreas(data.features.map((feature: { properties: { code: string; name: string } }) => feature.properties));
-    }).catch(() => {
-      if (active) setComplaintAreas([]);
-    });
-    return () => { active = false; };
-  }, [user]);
+  const boundaries = useComplaintBoundaries(user?.role === "citizen");
+  const complaintAreas = boundaries.data?.features.map(({ properties }) => properties) ?? [];
+  const complaintFilters = new URLSearchParams({
+    search,
+    issue,
+    status,
+    since: date,
+    until,
+    mine: String(page === "My Reports"),
+  });
+  if (user?.role === "citizen" && complaintArea) complaintFilters.set("area", complaintArea);
+  if (user?.role === "citizen" && nearby) {
+    complaintFilters.set("latitude", String(nearby.latitude));
+    complaintFilters.set("longitude", String(nearby.longitude));
+    complaintFilters.set("radius_km", radiusKm);
+  }
+  const filterQuery = complaintFilters.toString();
 
   // Fetch complaints and metrics
   useEffect(() => {
     let active = true;
     setBusy(true);
 
-    const params = new URLSearchParams({
-      search,
-      issue,
-      status,
-      since: date,
-      until,
-      sort,
-      offset: String(offset),
-      limit: "40",
-      mine: String(page === "My Reports"),
-    });
-    if (user?.role === "citizen" && complaintArea) params.set("area", complaintArea);
-    if (user?.role === "citizen" && nearby) {
-      params.set("latitude", String(nearby.latitude));
-      params.set("longitude", String(nearby.longitude));
-      params.set("radius_km", radiusKm);
-    }
+    const params = new URLSearchParams(filterQuery);
+    params.set("sort", sort);
+    params.set("offset", String(offset));
+    params.set("limit", "40");
 
     const timer = setTimeout(() => {
       // The counters are public; the list itself needs an account.
@@ -480,7 +565,7 @@ export function App() {
       active = false;
       clearTimeout(timer);
     };
-  }, [search, issue, status, date, until, sort, page, offset, refresh, user, complaintArea, nearby, radiusKm]);
+  }, [filterQuery, sort, offset, refresh, user]);
 
   // A different account (or none) must not see the previous one's list, drawer or draft report.
   const sessionKey = user?.id ?? null;
@@ -1125,6 +1210,7 @@ export function App() {
                 user={user}
                 onSignOut={handleLogout}
                 onOpenReputation={user.role === "citizen" ? openReputationModal : undefined}
+                onOpenWalkthrough={citizenId ? openWalkthrough : undefined}
                 onLinkPhone={
                   user.role === "citizen" && !user.phone && authOptions.phone_auth_enabled
                     ? () => setLinkPhoneModal(true)
@@ -1148,6 +1234,7 @@ export function App() {
 
         {/* MAIN BODY CONTENT */}
         <main>
+          {renderWalkthrough("top")}
           {page === "Workers" ? (
             isAdmin ? <Workers /> : <p role="alert">{t("audit.denied")}</p>
           ) : page === "My Tasks" ? (
@@ -1167,6 +1254,7 @@ export function App() {
                 <p>{t("report.subtitle")}</p>
               </div>
 
+              {success && renderWalkthrough("report")}
               {success ? (
                 <section className="success card">
                   <div className="success-icon">
@@ -1206,6 +1294,7 @@ export function App() {
                         </div>
                       ))}
                     </div>
+                    {renderWalkthrough("report")}
 
                     {step === 1 ? (
                       <>
@@ -1373,6 +1462,7 @@ export function App() {
                         <div className="section-number">{t("steps.of", { n: 2 })}</div>
                         <h2>{t("s2.title")}</h2>
                         <p className="muted">{t("s2.sub")}</p>
+                        {renderWalkthrough("photo")}
 
                         <input
                           ref={fileInput}
@@ -1439,6 +1529,7 @@ export function App() {
                           </p>
                         ) : null}
 
+                        {renderWalkthrough("location")}
                         <div className="location-heading">
                           <label className="field-label">{t("loc.label")} *</label>
                           <span className="muted">{t("loc.hint")}</span>
@@ -1789,6 +1880,7 @@ export function App() {
                 </div>
 
                 {/* FILTER BAR */}
+                {renderWalkthrough("nearby")}
                 <div className="filter-bar">
                   {user?.role === "citizen" && (
                     <div className="complaint-location-filters">
@@ -1912,6 +2004,7 @@ export function App() {
                 )}
 
                 {/* MAP & COMPLAINT LIST SPLIT VIEW */}
+                {renderWalkthrough("map")}
                 <div className={"map-list view-" + view}>
                   <div className="main-map">
                     <ComplaintMap
@@ -1919,6 +2012,7 @@ export function App() {
                       selected={selected}
                       onSelect={setSelected}
                       onDetails={openDetails}
+                      heatmap={user ? { viewerId: user.id, filters: filterQuery, refresh } : undefined}
                     />
                     <div className="map-caption">
                       <span>

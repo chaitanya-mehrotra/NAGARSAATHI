@@ -1,8 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
+import { walkthroughStorageKey, WALKTHROUGH_STOPS } from "../src/components/CitizenWalkthrough";
+import { setLang } from "../src/i18n";
 import { setSession } from "../src/services";
 
 function reply(data: unknown, status = 200) {
@@ -43,6 +45,53 @@ function renderApp(path = "/") {
 afterEach(() => {
   vi.unstubAllGlobals();
   localStorage.clear();
+  setLang("en");
+});
+
+describe("citizen walkthrough", () => {
+  it("remembers a dismissal per citizen, supports replay, and keeps the step on language change", async () => {
+    stubApi({});
+    const citizen = { id: "walkthrough-one", name: "Walkthrough user", role: "citizen" } as const;
+    setSession("citizen-token", citizen);
+    const first = renderApp();
+    let guide = within(await screen.findByRole("dialog", { name: "Welcome to NagarSaathi" }));
+    fireEvent.click(guide.getByRole("button", { name: "Skip walkthrough" }));
+    expect(localStorage.getItem(walkthroughStorageKey(citizen.id))).toBe("seen");
+    first.unmount();
+
+    const second = renderApp();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Account menu.*Walkthrough user/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "View walkthrough" }));
+    guide = within(await screen.findByRole("dialog", { name: "Welcome to NagarSaathi" }));
+    fireEvent.click(guide.getByRole("button", { name: "Next" }));
+    guide = within(await screen.findByRole("dialog", { name: "Find complaints near you" }));
+    fireEvent.click(guide.getByRole("button", { name: "ಕನ್ನಡ" }));
+    guide = within(await screen.findByRole("dialog", { name: "ನಿಮ್ಮ ಹತ್ತಿರದ ದೂರುಗಳನ್ನು ಹುಡುಕಿ" }));
+    expect(guide.getByText(`ಹಂತ 2 / ${WALKTHROUGH_STOPS.length}`)).toBeVisible();
+    fireEvent.click(guide.getByRole("button", { name: "English" }));
+
+    for (let index = 2; index < WALKTHROUGH_STOPS.length; index++) {
+      fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Next" }));
+    }
+    guide = within(await screen.findByRole("dialog", { name: "Track your complaints" }));
+    fireEvent.click(guide.getByRole("button", { name: "Done" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    second.unmount();
+
+    setSession("another-citizen-token", { ...citizen, id: "walkthrough-two" });
+    renderApp();
+    expect(await screen.findByRole("dialog", { name: "Welcome to NagarSaathi" })).toBeVisible();
+  });
+
+  it.each(["admin", "operator"] as const)("does not show the guide or account menu entry to a %s", (role) => {
+    stubApi({});
+    setSession(`${role}-token`, { id: role, name: "Staff user", role });
+    renderApp();
+    fireEvent.click(screen.getByRole("button", { name: /Account menu.*Staff user/ }));
+    expect(screen.queryByRole("menuitem", { name: "View walkthrough" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
 });
 
 describe("complaint photo check", () => {

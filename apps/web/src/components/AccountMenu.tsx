@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Award, LogOut, ShieldCheck, Smartphone } from "lucide-react";
+import { Award, BookOpen, LogOut, ShieldCheck, Smartphone } from "lucide-react";
 import { useI18n } from "../i18n";
 
 type Person = {
@@ -32,11 +32,13 @@ export function AccountMenu({
   onSignOut,
   onLinkPhone,
   onOpenReputation,
+  onOpenWalkthrough,
 }: {
   user: Person;
   onSignOut: () => void;
   onLinkPhone?: () => void;
   onOpenReputation?: () => void;
+  onOpenWalkthrough?: () => void;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -132,6 +134,21 @@ export function AccountMenu({
             >
               <Smartphone size={16} />
               {t("phone.linkMenu")}
+            </button>
+          )}
+          {onOpenWalkthrough && user.role === "citizen" && (
+            <button
+              type="button"
+              role="menuitem"
+              className="account-item"
+              onClick={() => {
+                setOpen(false);
+                button.current?.focus();
+                onOpenWalkthrough();
+              }}
+            >
+              <BookOpen size={16} />
+              {t("walkthrough.replay")}
             </button>
           )}
           <button

@@ -37,17 +37,17 @@ def test_list_returns_area_name_and_hint_but_not_the_raw_reason(card_api):
     marker = "card-" + uuid4().hex[:8]
     with engine.begin() as connection:
         area = connection.execute(
-            text("SELECT id, boundary_version, display_name FROM areas WHERE code='southwest'")
+            text("SELECT id, pilot_id, boundary_version, display_name FROM areas WHERE code='southwest'")
         ).mappings().one()
         connection.execute(
             text("""
                 INSERT INTO reports (id, public_reference, reporter_id, description, claimed_category, state,
-                    validation_revision, review_reason, confirmed_point, area_id, boundary_version)
+                    validation_revision, review_reason, confirmed_point, area_id, pilot_id, boundary_version)
                 VALUES (:id, :ref, :u, :d, 'pothole', 'awaiting_review', 1, 'photo_needs_review',
-                    ST_SetSRID(ST_MakePoint(77.62, 12.92), 4326)::geography, :a, :bv)
+                    ST_SetSRID(ST_MakePoint(77.62, 12.92), 4326)::geography, :a, :pilot, :bv)
             """),
             {"id": uuid4(), "ref": "NS-" + uuid4().hex.upper(), "u": body["user"]["id"], "d": marker,
-             "a": area["id"], "bv": area["boundary_version"]},
+             "a": area["id"], "pilot": area["pilot_id"], "bv": area["boundary_version"]},
         )
     items = client.get("/api/v1/complaints", params={"search": marker}, headers=headers).json()["items"]
     assert len(items) == 1

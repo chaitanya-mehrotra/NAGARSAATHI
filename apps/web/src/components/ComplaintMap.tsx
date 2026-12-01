@@ -1,4 +1,6 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import type { components } from "@nagarsaathi/contracts";
 import {
   MapContainer,
   TileLayer,
@@ -11,6 +13,13 @@ import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { LocateFixed, Maximize2 } from "lucide-react";
 import { useI18n } from "../i18n";
+import { request } from "../services";
+import {
+  ComplaintHeatmapLayer,
+  ComplaintHeatmapLegend,
+  type HeatmapArea,
+  useComplaintBoundaries,
+} from "./ComplaintHeatmap";
 
 export interface MapRow {
   id: string | number;
@@ -58,6 +67,7 @@ function MapController({
   point,
   onPoint,
   locate,
+  heatmapAreas,
 }: {
   rows: MapRow[];
   selected?: MapRow | null;
@@ -65,8 +75,10 @@ function MapController({
   point?: [number, number] | null;
   onPoint?: (coord: [number, number]) => void;
   locate?: [number, number] | null;
+  heatmapAreas?: HeatmapArea[];
 }) {
   const map = useMap();
+  const lastFit = useRef(0);
 
   useMapEvents({
     click: (e) => onPoint?.([e.latlng.lat, e.latlng.lng]),
@@ -87,15 +99,17 @@ function MapController({
   }, [selected, map]);
 
   useEffect(() => {
-    if (fitTrigger && rows.length > 0) {
-      const validPoints = rows
-        .filter((r) => r.latitude && r.longitude)
-        .map((r) => [r.latitude, r.longitude] as [number, number]);
-      if (validPoints.length > 0) {
-        map.fitBounds(validPoints, { padding: [40, 40], maxZoom: 16 });
-      }
+    if (fitTrigger === lastFit.current) return;
+    lastFit.current = fitTrigger;
+    const bounds = heatmapAreas
+      ? L.geoJSON(heatmapAreas.map(({ boundary }) => boundary)).getBounds()
+      : L.latLngBounds(rows
+          .filter((r) => r.latitude && r.longitude)
+          .map((r): [number, number] => [r.latitude, r.longitude]));
+    if (bounds.isValid()) {
+      map.fitBounds(bounds, { padding: [40, 40], maxZoom: 16 });
     }
-  }, [fitTrigger, rows, map]);
+  }, [fitTrigger, rows, map, heatmapAreas]);
 
   useEffect(() => {
     if (locate) {
@@ -119,6 +133,7 @@ export interface ComplaintMapProps {
   onDetails?: (row: MapRow) => void;
   point?: [number, number] | null;
   onPoint?: (coord: [number, number]) => void;
+  heatmap?: { viewerId: string; filters: string; refresh: number };
 }
 
 export default function ComplaintMap({
@@ -128,11 +143,36 @@ export default function ComplaintMap({
   onDetails,
   point,
   onPoint,
+  heatmap,
 }: ComplaintMapProps) {
   const [fitTrigger, setFitTrigger] = useState(0);
   const [locate, setLocate] = useState<[number, number] | null>(null);
   const [error, setError] = useState("");
+  const [mapMode, setMapMode] = useState<"map" | "heatmap">("map");
   const { t } = useI18n();
+  const showHeatmap = !!heatmap && mapMode === "heatmap";
+  const boundaries = useComplaintBoundaries(showHeatmap);
+  const counts = useQuery<components["schemas"]["ComplaintAreaCount"][]>({
+    queryKey: ["complaint-heatmap", heatmap?.viewerId, heatmap?.filters, heatmap?.refresh],
+    queryFn: async ({ signal }) => {
+      const data = await request(`/api/v1/complaints/heatmap?${heatmap?.filters ?? ""}`, { signal });
+      if (!Array.isArray(data)) throw new Error("Invalid complaint heatmap counts");
+      return data;
+    },
+    enabled: showHeatmap,
+    retry: false,
+  });
+  const heatmapAreas = showHeatmap && boundaries.data && counts.data
+    ? boundaries.data.features.flatMap((boundary) => {
+        const result = counts.data.find(({ area_id }) => area_id === boundary.properties.id);
+        return result ? [{ boundary, count: result.count }] : [];
+      })
+    : [];
+  const heatmapError = boundaries.isError || counts.isError ||
+    (boundaries.isSuccess && counts.isSuccess &&
+      (heatmapAreas.length !== boundaries.data.features.length || heatmapAreas.length !== counts.data.length));
+  const heatmapLoading = boundaries.isFetching || counts.isFetching;
+  const fitLabel = t(showHeatmap ? "heatmap.fit" : "map.fit");
 
   const tileUrl =
     (import.meta as any).env?.VITE_TILE_URL ||
@@ -177,6 +217,7 @@ export default function ComplaintMap({
           point={point}
           onPoint={onPoint}
           locate={locate}
+          heatmapAreas={showHeatmap ? heatmapAreas : undefined}
         />
 
         {/* Selected location marker during complaint intake */}
@@ -191,6 +232,7 @@ export default function ComplaintMap({
         )}
 
         {/* Issue / Complaint markers */}
+        {showHeatmap && !heatmapError && <ComplaintHeatmapLayer areas={heatmapAreas} />}
         {rows.map((row) => {
           if (!row.latitude || !row.longitude) return null;
           const cat = row.issue_type || row.claimed_category || "pothole";
@@ -241,12 +283,23 @@ export default function ComplaintMap({
       </MapContainer>
 
       {/* Map Action Controls Overlay */}
-      <div className="map-actions">
+      <div className={heatmap ? "map-actions map-actions-with-mode" : "map-actions"}>
+        {heatmap && (
+          <div className="map-mode" role="group" aria-label={t("heatmap.mode")}>
+            <button type="button" aria-pressed={!showHeatmap} onClick={() => setMapMode("map")}>
+              {t("view.map")}
+            </button>
+            <button type="button" aria-pressed={showHeatmap} onClick={() => setMapMode("heatmap")}>
+              {t("heatmap.toggle")}
+            </button>
+          </div>
+        )}
         <button
           type="button"
           className="map-btn"
-          title={t("map.fit")}
-          aria-label={t("map.fit")}
+          title={fitLabel}
+          aria-label={fitLabel}
+          disabled={showHeatmap && heatmapAreas.length === 0}
           onClick={() => setFitTrigger((prev) => prev + 1)}
         >
           <Maximize2 size={16} />
@@ -261,6 +314,27 @@ export default function ComplaintMap({
           <LocateFixed size={16} />
         </button>
       </div>
+      {showHeatmap && (
+        <section className="heatmap-panel" aria-label={t("heatmap.toggle")}>
+          {heatmapLoading ? (
+            <p role="status">{t("heatmap.loading")}</p>
+          ) : heatmapError ? (
+            <>
+              <p role="alert">{t("heatmap.error")}</p>
+              <button type="button" className="text-button" onClick={() => {
+                void boundaries.refetch();
+                void counts.refetch();
+              }}>
+                {t("common.retry")}
+              </button>
+            </>
+          ) : heatmapAreas.length === 0 ? (
+            <p role="status">{t("heatmap.noAreas")}</p>
+          ) : (
+            <ComplaintHeatmapLegend areas={heatmapAreas} />
+          )}
+        </section>
+      )}
 
       {error && (
         <div

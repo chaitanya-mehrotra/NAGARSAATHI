@@ -15,6 +15,7 @@ from starlette.responses import Response
 from app.adapters.storage import build_media_storage
 from app.auth import MultiTokenVerifier, TokenVerifier
 from app.database import create_database_engine
+from app.domain.geography import ACTIVE_SERVICE_AREAS_SQL
 from app.health import check_database, check_media_backend
 from app.intake import AIGeneratedPhotoError
 from app.routes.analytics_routes import router as analytics_router
@@ -155,18 +156,17 @@ def create_app(
     @application.get("/api/v1/config/boundaries")
     def boundaries() -> dict[str, object]:
         with application.state.engine.connect() as connection:
-            areas = connection.execute(text("""
-                SELECT a.code, a.display_name, a.boundary_version, ST_AsGeoJSON(a.geom) AS geometry
-                FROM areas a JOIN pilots p ON p.id=a.pilot_id AND p.boundary_version=a.boundary_version
-                WHERE p.code=:pilot AND p.enabled AND a.effective_to IS NULL
-                ORDER BY a.display_name
+            areas = connection.execute(text(f"""
+                SELECT id, code, display_name, boundary_version, ST_AsGeoJSON(geom) AS geometry
+                FROM ({ACTIVE_SERVICE_AREAS_SQL}) active_areas
+                ORDER BY display_name
             """), {"pilot": current.pilot_code}).mappings().all()
         return {
             "type": "FeatureCollection",
             "features": [
                 {
                     "type": "Feature",
-                    "properties": {"code": area["code"], "name": area["display_name"],
+                    "properties": {"id": str(area["id"]), "code": area["code"], "name": area["display_name"],
                                    "boundary_version": area["boundary_version"]},
                     "geometry": json.loads(area["geometry"]),
                 }
