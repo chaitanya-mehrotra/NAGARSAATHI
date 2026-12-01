@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, CheckCheck, HardHat, MapPin, Undo2 } from "lucide-react";
+import { AlertTriangle, CheckCheck, HardHat, ImageOff, MapPin, Undo2 } from "lucide-react";
 import { getStoredToken, newUuid, reportPhotoUrl, request } from "../services";
 import { useI18n } from "../i18n";
 
@@ -28,31 +28,45 @@ export interface WorkInfo {
   repairs: RepairRecord[];
 }
 
-/** A repair photo; photos need the bearer token, so they are fetched as blobs. */
+/** Evidence needs the bearer token, so the preview and full-size link use a blob URL. */
 export function EvidencePhoto({ path }: { path: string }) {
-  const [src, setSrc] = useState("");
+  const { t } = useI18n();
+  const [result, setResult] = useState<{ path: string; src: string | null }>();
   useEffect(() => {
+    const controller = new AbortController();
     let url = "";
-    let active = true;
-    fetch(reportPhotoUrl(path), { headers: { Authorization: `Bearer ${getStoredToken()}` } })
-      .then((r) => (r.ok ? r.blob() : Promise.reject()))
-      .then((blob) => {
-        if (!active) return;
-        url = URL.createObjectURL(blob);
-        setSrc(url);
+    fetch(reportPhotoUrl(path), {
+      headers: { Authorization: `Bearer ${getStoredToken()}` },
+      signal: controller.signal,
+    })
+      .then((response) => {
+        if (!response.ok) throw new Error("Photo request failed");
+        return response.blob();
       })
-      .catch(() => {});
+      .then((blob) => {
+        if (controller.signal.aborted) return;
+        url = URL.createObjectURL(blob);
+        setResult({ path, src: url });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setResult({ path, src: null });
+      });
     return () => {
-      active = false;
+      controller.abort();
       if (url) URL.revokeObjectURL(url);
     };
   }, [path]);
+
+  const src = result?.path === path ? result.src : undefined;
   return src ? (
-    <a href={src} target="_blank" rel="noreferrer">
-      <img className="evidence-photo" src={src} alt="" />
+    <a className="evidence-photo" href={src} target="_blank" rel="noreferrer" aria-label={t("work.photoOpen")}>
+      <img src={src} alt="" onError={() => setResult({ path, src: null })} />
     </a>
   ) : (
-    <span className="evidence-photo loading" />
+    <span className="evidence-photo evidence-photo-state">
+      {src === null && <ImageOff size={18} aria-hidden="true" />}
+      {t(src === null ? "work.photoUnavailable" : "work.photoLoading")}
+    </span>
   );
 }
 

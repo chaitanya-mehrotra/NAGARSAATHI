@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowLeft,
   Camera,
   CheckCheck,
+  ClipboardList,
   HardHat,
   MapPin,
   Play,
+  RefreshCw,
   Upload,
 } from "lucide-react";
 import { useI18n } from "../i18n";
@@ -23,8 +26,8 @@ interface WorkTask {
   point: { longitude: number; latitude: number; confirmed: boolean };
   priority: { score: number; band: string } | null;
   area_name: string | null;
-  headline: string;
-  address: string;
+  headline: string | null;
+  address: string | null;
   target_resolution_hours: number | null;
   due_at: string | null;
   last_action_at: string | null;
@@ -68,6 +71,20 @@ interface TaskDetail {
   repairs: RepairRecord[];
 }
 
+const statusLabels = {
+  assigned: "worker.stats.toStart",
+  reopened: "work.status.reopened",
+  in_progress: "worker.stats.inProgress",
+  resolution_pending: "worker.stats.awaitingCheck",
+  resolved: "worker.stats.completed",
+} as const;
+
+function TaskStatus({ status }: { status: string }) {
+  const { t } = useI18n();
+  const label = statusLabels[status as keyof typeof statusLabels];
+  return <span className="worker-status" data-status={status}>{label ? t(label) : status}</span>;
+}
+
 /**
  * Web workspace for signed-in field workers (`operator` role):
  * lets workers view their assigned tasks, start work, and upload
@@ -79,9 +96,13 @@ export function WorkerDashboard() {
   const [tasks, setTasks] = useState<WorkTask[]>([]);
   const [profile, setProfile] = useState<WorkerProfile | null>(null);
   const [selectedId, setSelectedId] = useState<string>("");
-  const [detail, setDetail] = useState<TaskDetail | null>(null);
+  const [loadedDetail, setDetail] = useState<TaskDetail | null>(null);
+  const [mobileDetail, setMobileDetail] = useState(false);
+  const [refresh, setRefresh] = useState(0);
   const [loadingList, setLoadingList] = useState(true);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [listFailed, setListFailed] = useState(false);
+  const [detailFailed, setDetailFailed] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -94,62 +115,104 @@ export function WorkerDashboard() {
   const [gpsBusy, setGpsBusy] = useState(false);
   const [gpsError, setGpsError] = useState("");
 
-  const loadList = useCallback(async () => {
+  const gpsRequest = useRef(0);
+  const backButton = useRef<HTMLButtonElement>(null);
+  const taskList = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
     setLoadingList(true);
-    setError("");
-    try {
-      const [listData, meData] = await Promise.all([
-        request(`/api/v1/work?scope=${scope}`),
-        request("/api/v1/work/me"),
-      ]);
-      const items = (Array.isArray(listData) ? listData : []) as WorkTask[];
-      setTasks(items);
-      setProfile(meData as WorkerProfile);
-      setSelectedId((prev) => {
-        if (prev && items.some((i) => i.id === prev)) return prev;
-        return items[0]?.id ?? "";
+    setListFailed(false);
+    request(`/api/v1/work?scope=${scope}`, { signal: controller.signal })
+      .then((data: WorkTask[]) => {
+        if (controller.signal.aborted) return;
+        if (!Array.isArray(data)) throw new Error("Expected a task list");
+        setSelectedId((previous) => data.some((task) => task.id === previous) ? previous : data[0]?.id ?? "");
+        setTasks(data);
+        if (!data.length) setMobileDetail(false);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setListFailed(true);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingList(false);
       });
-    } catch (err: any) {
-      setError(err?.message || t("work.failed"));
-    } finally {
-      setLoadingList(false);
-    }
-  }, [scope, t]);
+    return () => controller.abort();
+  }, [scope, refresh]);
 
-  const loadDetail = useCallback(async (issueId: string) => {
-    if (!issueId) {
-      setDetail(null);
-      return;
-    }
+  useEffect(() => {
+    const controller = new AbortController();
+    request("/api/v1/work/me", { signal: controller.signal })
+      .then((data: WorkerProfile) => {
+        if (!controller.signal.aborted) setProfile(data);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [scope, refresh]);
+
+  useEffect(() => {
+    if (!selectedId) return;
+    const controller = new AbortController();
     setLoadingDetail(true);
-    setMessage("");
+    setDetailFailed(false);
+    request(`/api/v1/work/${selectedId}`, { signal: controller.signal })
+      .then((data: TaskDetail) => {
+        if (!controller.signal.aborted) setDetail(data);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setDetailFailed(true);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingDetail(false);
+      });
+    return () => controller.abort();
+  }, [selectedId, refresh]);
+
+  useEffect(() => {
+    setChecklist({});
+    setFiles([]);
+    setNotes("");
+    setLocation(null);
+    setGpsBusy(false);
+    setGpsError("");
+    return () => { gpsRequest.current += 1; };
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (mobileDetail && backButton.current?.getClientRects().length) backButton.current.focus();
+  }, [mobileDetail]);
+
+  function changeScope(next: typeof scope) {
+    if (next === scope || busy) return;
     setError("");
-    try {
-      const data = (await request(`/api/v1/work/${issueId}`)) as TaskDetail;
-      setDetail(data);
-      const initialChecklist: Record<string, boolean> = {};
-      for (const item of data.checklist ?? []) {
-        initialChecklist[item.code] = false;
-      }
-      setChecklist(initialChecklist);
-      setFiles([]);
-      setNotes("");
-      setLocation(null);
-      setGpsError("");
-    } catch (err: any) {
-      setError(err?.message || t("work.failed"));
-    } finally {
-      setLoadingDetail(false);
+    setMessage("");
+    setMobileDetail(false);
+    setSelectedId("");
+    setTasks([]);
+    setListFailed(false);
+    setDetailFailed(false);
+    setLoadingList(true);
+    setScope(next);
+  }
+
+  function selectTask(id: string) {
+    if (id !== selectedId) {
+      setError("");
+      setMessage("");
+      setLoadingDetail(true);
+      setDetailFailed(false);
+      setSelectedId(id);
     }
-  }, [t]);
+    setMobileDetail(true);
+  }
 
-  useEffect(() => {
-    void loadList();
-  }, [loadList]);
+  function refreshTasks() {
+    setLoadingList(true);
+    setLoadingDetail(Boolean(selectedId));
+    setRefresh((value) => value + 1);
+  }
 
-  useEffect(() => {
-    void loadDetail(selectedId);
-  }, [selectedId, loadDetail]);
+  const detail = loadedDetail?.issue.id === selectedId ? loadedDetail : null;
 
   async function handleStartWork() {
     if (!detail) return;
@@ -168,7 +231,7 @@ export function WorkerDashboard() {
         }),
       });
       setMessage(t("worker.startedToast"));
-      await Promise.all([loadList(), loadDetail(detail.issue.id)]);
+      refreshTasks();
     } catch (err: any) {
       setError(err?.message || t("work.failed"));
     } finally {
@@ -183,8 +246,10 @@ export function WorkerDashboard() {
     }
     setGpsBusy(true);
     setGpsError("");
+    const id = ++gpsRequest.current;
     navigator.geolocation.getCurrentPosition(
       (pos) => {
+        if (id !== gpsRequest.current) return;
         setLocation({
           latitude: Number(pos.coords.latitude.toFixed(6)),
           longitude: Number(pos.coords.longitude.toFixed(6)),
@@ -193,6 +258,7 @@ export function WorkerDashboard() {
         setGpsBusy(false);
       },
       () => {
+        if (id !== gpsRequest.current) return;
         setGpsError(t("worker.gpsError"));
         setGpsBusy(false);
       },
@@ -209,6 +275,10 @@ export function WorkerDashboard() {
     }
     if (!location) {
       setError(t("worker.locationRequired"));
+      return;
+    }
+    if (detail.checklist.some((item) => item.required && !checklist[item.code])) {
+      setError(t("worker.checklistRequired"));
       return;
     }
     const cleanNote = notes.trim();
@@ -247,7 +317,12 @@ export function WorkerDashboard() {
         }),
       });
       setMessage(t("worker.proofSubmittedToast"));
-      await Promise.all([loadList(), loadDetail(detail.issue.id)]);
+      setFiles([]);
+      setNotes("");
+      setChecklist({});
+      setLocation(null);
+      setGpsError("");
+      refreshTasks();
     } catch (err: any) {
       setError(err?.message || t("work.failed"));
     } finally {
@@ -256,144 +331,141 @@ export function WorkerDashboard() {
   }
 
   const issue = detail?.issue ?? null;
-  const canStart = issue?.status === "assigned";
-  const canSubmitProof = issue && (issue.status === "assigned" || issue.status === "in_progress");
+  const canStart = issue?.status === "assigned" || issue?.status === "reopened";
+  const canSubmitProof = issue?.status === "in_progress";
+  const beforePhotos = [...new Set(detail?.reports.flatMap((report) => report.photo_urls) ?? [])];
 
   return (
-    <section>
-      <div className="page-heading">
+    <section className="worker-workspace">
+      <div className="page-heading worker-heading">
         <h1>
-          <HardHat size={24} style={{ verticalAlign: "-4px", marginRight: 8 }} />
+          <HardHat size={27} aria-hidden="true" />
           {t("worker.tasksTitle")}
         </h1>
-        <p>
-          {profile ? `${profile.name}${profile.team ? ` · ${profile.team}` : ""} — ` : ""}
-          {t("worker.tasksSubtitle")}
-        </p>
+        {profile && <p className="worker-identity">{profile.name}{profile.team && ` · ${profile.team}`}</p>}
+        <p>{t("worker.tasksSubtitle")}</p>
       </div>
 
       {profile && (
-        <div className="worker-stats-row">
-          <div className="card">
-            <span className="muted">{t("worker.stats.toStart")}</span>
-            <h2 style={{ margin: "4px 0 0" }}>{profile.stats.to_start}</h2>
-          </div>
-          <div className="card">
-            <span className="muted">{t("worker.stats.inProgress")}</span>
-            <h2 style={{ margin: "4px 0 0" }}>{profile.stats.in_progress}</h2>
-          </div>
-          <div className="card">
-            <span className="muted">{t("worker.stats.awaitingCheck")}</span>
-            <h2 style={{ margin: "4px 0 0" }}>{profile.stats.awaiting_check}</h2>
-          </div>
-          <div className="card">
-            <span className="muted">{t("worker.stats.completed")}</span>
-            <h2 style={{ margin: "4px 0 0" }}>{profile.stats.completed}</h2>
-          </div>
-        </div>
+        <dl className="worker-stats-row">
+          <div className="card"><dt>{t("worker.stats.toStart")}</dt><dd>{profile.stats.to_start}</dd></div>
+          <div className="card"><dt>{t("worker.stats.inProgress")}</dt><dd>{profile.stats.in_progress}</dd></div>
+          <div className="card"><dt>{t("worker.stats.awaitingCheck")}</dt><dd>{profile.stats.awaiting_check}</dd></div>
+          <div className="card"><dt>{t("worker.stats.completed")}</dt><dd>{profile.stats.completed}</dd></div>
+        </dl>
       )}
 
-      <div className="drawer-actions" style={{ marginBottom: 14 }}>
-        <button
-          type="button"
-          className={scope === "active" ? "primary" : "ghost"}
-          onClick={() => setScope("active")}
-        >
-          {t("worker.tab.active")}
-        </button>
-        <button
-          type="button"
-          className={scope === "done" ? "primary" : "ghost"}
-          onClick={() => setScope("done")}
-        >
-          {t("worker.tab.done")}
+      <div className="worker-tabs-bar">
+        <div className="worker-tabs" role="group" aria-label={t("worker.taskViews")}>
+          <button type="button" aria-pressed={scope === "active"} disabled={busy} onClick={() => changeScope("active")}>
+            <ClipboardList size={16} aria-hidden="true" /> {t("worker.tab.active")}
+          </button>
+          <button type="button" aria-pressed={scope === "done"} disabled={busy} onClick={() => changeScope("done")}>
+            <CheckCheck size={16} aria-hidden="true" /> {t("worker.tab.done")}
+          </button>
+        </div>
+        <button type="button" className="worker-secondary" onClick={refreshTasks} disabled={busy || loadingList}>
+          <RefreshCw size={15} aria-hidden="true" /> {t("worker.refresh")}
         </button>
       </div>
 
       {error && (
-        <p role="alert" style={{ color: "var(--critical)", fontWeight: 600 }}>
+        <p className="worker-notice worker-error" role="alert">
           {error}
         </p>
       )}
       {message && (
-        <p role="status" style={{ color: "#1f5a3c", fontWeight: 600 }}>
+        <p className="worker-notice" role="status">
           {message}
         </p>
       )}
 
-      <div className="worker-grid">
-        {/* Task list */}
-        <div style={{ display: "grid", gap: 10 }}>
+      <div className="worker-grid" data-mobile-detail={mobileDetail} data-has-tasks={!listFailed && tasks.length > 0}>
+        <div className="worker-task-list" ref={taskList} aria-busy={loadingList}>
           {loadingList ? (
-            <p className="muted">{t("audit.loading")}</p>
+            <p className="card worker-empty" role="status">{t("audit.loading")}</p>
+          ) : listFailed ? (
+            <p className="card worker-empty" role="alert">{t("worker.listFailed")}</p>
           ) : tasks.length === 0 ? (
-            <div className="card">
-              <p className="muted" style={{ margin: 0 }}>
-                {scope === "active" ? t("worker.noTasks") : t("worker.noDoneTasks")}
-              </p>
-            </div>
+            <p className="card worker-empty" role="status">
+              {scope === "active" ? t("worker.noTasks") : t("worker.noDoneTasks")}
+            </p>
           ) : (
             tasks.map((item) => (
               <button
                 key={item.id}
                 type="button"
-                className={`card worker-task-card${selectedId === item.id ? " selected" : ""}`}
-                onClick={() => setSelectedId(item.id)}
+                className="card worker-task-card"
+                aria-pressed={selectedId === item.id}
+                disabled={busy}
+                onClick={() => selectTask(item.id)}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                  <strong>{item.public_reference}</strong>
-                  <span className="score-chip routine">{t(`work.status.${item.status}` as any)}</span>
+                <div className="worker-card-meta">
+                  <span className="worker-reference" title={item.public_reference}>{item.public_reference}</span>
+                  <TaskStatus status={item.status} />
                 </div>
-                <div className="muted" style={{ fontSize: "0.84rem", marginTop: 4 }}>
+                <strong>{item.headline || t(`issue.${item.category}` as any)}</strong>
+                <span className="muted worker-card-location">
                   {t(`issue.${item.category}` as any)}
                   {item.area_name ? ` · ${item.area_name}` : ""}
-                </div>
-                <p style={{ margin: "6px 0 0", fontSize: "0.9rem" }}>{item.headline}</p>
+                </span>
               </button>
             ))
           )}
         </div>
 
-        {/* Selected task detail + after-photo proof uploader */}
-        <div className="card" style={{ display: "grid", gap: 14 }}>
+        <div className="card worker-detail" aria-busy={loadingDetail && Boolean(selectedId)}>
+          <button
+            type="button"
+            className="worker-secondary worker-back"
+            ref={backButton}
+            disabled={busy}
+            onClick={() => {
+              setMobileDetail(false);
+              requestAnimationFrame(() => taskList.current?.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus());
+            }}
+          >
+            <ArrowLeft size={16} aria-hidden="true" /> {t("worker.backToList")}
+          </button>
           {loadingDetail ? (
-            <p className="muted">{t("audit.loading")}</p>
+            <p className="muted" role="status">{t("audit.loading")}</p>
+          ) : detailFailed ? (
+            <p className="muted" role="alert">{t("worker.detailFailed")}</p>
           ) : !detail || !issue ? (
-            <p className="muted" style={{ margin: 0 }}>
-              {t("worker.selectTask")}
-            </p>
+            <p className="muted">{t("worker.selectTask")}</p>
           ) : (
             <>
-              <div className="field-work-head">
+              <div className="worker-detail-head">
                 <div>
-                  <span className="muted" style={{ fontSize: "0.84rem" }}>
+                  <span className="worker-detail-reference">
                     {issue.public_reference} · {t(`issue.${issue.category}` as any)}
                   </span>
-                  <h2 style={{ margin: "2px 0 0" }}>{issue.headline}</h2>
+                  <h2>{issue.headline || t(`issue.${issue.category}` as any)}</h2>
                 </div>
-                <span className="score-chip routine">{t(`work.status.${issue.status}` as any)}</span>
+                <TaskStatus status={issue.status} />
               </div>
 
               {issue.address && (
-                <p className="muted" style={{ margin: 0 }}>
-                  <MapPin size={14} /> {issue.address}
+                <p className="muted worker-location">
+                  <MapPin size={16} aria-hidden="true" /> {issue.address}
                 </p>
               )}
 
-              {/* Before photos from citizen reports */}
-              {detail.reports.some((r) => r.photo_urls.length > 0) && (
+              {issue.status === "resolution_pending" && (
+                <p className="worker-notice worker-pending">{t("worker.pendingReview")}</p>
+              )}
+
+              {beforePhotos.length > 0 && (
                 <div className="evidence">
                   <h4 style={{ margin: 0 }}>{t("worker.beforePhotos")}</h4>
                   <div className="evidence-photos">
-                    {detail.reports.flatMap((r) =>
-                      r.photo_urls.map((p) => <EvidencePhoto key={p} path={p} />),
-                    )}
+                    {beforePhotos.map((path) => <EvidencePhoto key={path} path={path} />)}
                   </div>
                 </div>
               )}
 
               {canStart && (
-                <div className="drawer-actions">
+                <div className="worker-actions">
                   <button type="button" className="primary" disabled={busy} onClick={handleStartWork}>
                     <Play size={15} /> {t("worker.startWork")}
                   </button>
@@ -455,8 +527,8 @@ export function WorkerDashboard() {
 
                   <div>
                     <span className="field-label">{t("worker.mapLocationHint")}</span>
-                    <div className="drawer-actions" style={{ marginBottom: 8 }}>
-                      <button type="button" className="ghost" onClick={handleUseGps} disabled={gpsBusy}>
+                    <div className="worker-actions worker-location-actions">
+                      <button type="button" className="worker-secondary" onClick={handleUseGps} disabled={gpsBusy || busy}>
                         <MapPin size={15} /> {gpsBusy ? t("worker.gpsLoading") : t("worker.gpsButton")}
                       </button>
                       {location && (
@@ -523,7 +595,7 @@ export function WorkerDashboard() {
                     />
                   </label>
 
-                  <div className="drawer-actions">
+                  <div className="worker-actions">
                     <button className="primary" type="submit" disabled={busy}>
                       <Upload size={15} />{" "}
                       {busy ? t("worker.submittingProof") : t("worker.submitProofBtn")}
