@@ -4,13 +4,19 @@
   "private": true,
   "workspaces": [
     "apps/web",
-    "packages/contracts"
+    "apps/mobile",
+    "packages/contracts",
+    "packages/shared"
   ],
   "scripts": {
     "dev": "npm run dev --workspace @nagarsaathi/web",
     "build": "npm run build --workspace @nagarsaathi/web",
     "typecheck": "npm run typecheck --workspace @nagarsaathi/web",
     "test": "npm run test --workspace @nagarsaathi/web",
+    "dev:mobile": "npm run dev --workspace @nagarsaathi/mobile",
+    "build:mobile": "npm run build --workspace @nagarsaathi/mobile",
+    "typecheck:mobile": "npm run typecheck --workspace @nagarsaathi/mobile",
+    "test:mobile": "npm run test --workspace @nagarsaathi/mobile",
     "test:e2e": "playwright test",
     "format": "prettier --write apps/web packages/contracts config fixtures docs README.md compose.yaml package.json",
     "format:check": "prettier --check apps/web packages/contracts config fixtures docs README.md compose.yaml package.json",

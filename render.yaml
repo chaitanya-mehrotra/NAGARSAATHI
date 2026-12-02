@@ -1,6 +1,9 @@
 # Render Blueprint for NagarSaathi V2
 # Docs: https://render.com/docs/blueprint-spec
 #
+# - For Capacitor Android builds (apps/mobile), include https://localhost in CORS_ORIGINS
+#   alongside https://nagarsaathi-web.onrender.com (androidScheme: "https").
+#
 # Notes on ML models:
 # - AI-generated photo detector (models/photo-origin-frontier.onnx via onnxruntime + C2PA)
 #   runs INSIDE nagarsaathi-api on upload (~42 MB ONNX model, works on Render Free).
@@ -40,6 +43,7 @@ services:
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
+      # Include https://localhost alongside your web URL so the Capacitor Android app can call the API.
       - key: CORS_ORIGINS
         sync: false
       - key: JWT_SECRET

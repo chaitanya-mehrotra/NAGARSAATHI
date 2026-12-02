@@ -1,0 +1,12 @@
+{
+  "name": "@nagarsaathi/shared",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./phoneAuth": "./src/phoneAuth.ts"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.119.2"
+  }
+}
